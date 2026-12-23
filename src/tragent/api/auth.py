@@ -18,6 +18,7 @@ from redis import Redis
 from tragent.api.dependencies import DatabasePoolDependency, RedisDependency, SettingsDependency
 from tragent.config import Settings
 from tragent.db import DatabasePool
+from tragent.notices import notice
 
 _ALGORITHM = "HS256"
 _ACCESS_TOKEN_EXPIRE_MINUTES = 30
@@ -44,6 +45,12 @@ def authenticate_user(pool: DatabasePool, username: str, password: str) -> int |
             (username, password),
         ).fetchone()
     return row["id"] if row else None
+
+
+def user_exists(pool: DatabasePool, user_id: int) -> bool:
+    with pool.connection() as connection:
+        row = connection.execute("SELECT 1 FROM users WHERE id = %s", (user_id,)).fetchone()
+    return row is not None
 
 
 def create_user(pool: DatabasePool, username: str, password: str) -> int:
@@ -86,7 +93,7 @@ def get_current_user(
 ) -> int:
     user_id = user_from_token(credentials.credentials, settings)
     if user_id is None:
-        raise _authentication_error("Invalid or expired access token")
+        raise _authentication_error("access_token_invalid")
     return user_id
 
 
@@ -108,7 +115,7 @@ def register(
     try:
         user_id = create_user(pool, body.username, body.password)
     except UniqueViolation:
-        raise HTTPException(status.HTTP_409_CONFLICT, "This username is already taken") from None
+        raise HTTPException(status.HTTP_409_CONFLICT, notice("username_taken")) from None
     return _start_session(user_id, settings, redis, response)
 
 
@@ -122,21 +129,24 @@ def login(
 ) -> Token:
     user_id = authenticate_user(pool, body.username, body.password)
     if user_id is None:
-        raise _authentication_error("Incorrect username or password")
+        raise _authentication_error("credentials_incorrect")
     return _start_session(user_id, settings, redis, response)
 
 
 @router.post("/refresh")
 def refresh(
     refresh_token: RefreshCookie,
+    pool: DatabasePoolDependency,
     settings: SettingsDependency,
     redis: RedisDependency,
     response: Response,
 ) -> Token:
     # Each refresh token works once: a replayed or stolen copy finds nothing.
     user_id = redis.getdel(_refresh_key(refresh_token)) if refresh_token else None
-    if user_id is None:
-        raise _authentication_error("The session has ended; sign in again")
+    # Access tokens are checked by signature alone, so a deleted user's session ends here, at
+    # most one access token's lifetime after the deletion.
+    if user_id is None or not user_exists(pool, int(user_id)):
+        raise _authentication_error("session_ended")
     return _start_session(int(user_id), settings, redis, response)
 
 
@@ -169,19 +179,9 @@ def _refresh_key(refresh_token: str) -> str:
     return f"tragent:refresh:{sha256(refresh_token.encode()).hexdigest()}"
 
 
-def _authentication_error(detail: str) -> HTTPException:
+def _authentication_error(code: str) -> HTTPException:
     return HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail=detail,
+        status.HTTP_401_UNAUTHORIZED,
+        notice(code),
         headers={"WWW-Authenticate": "Bearer"},
     )
-
-
-__all__ = [
-    "CurrentUserDependency",
-    "LoginRequest",
-    "Token",
-    "get_current_user",
-    "router",
-    "user_from_token",
-]

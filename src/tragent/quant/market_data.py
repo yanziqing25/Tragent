@@ -1,444 +1,229 @@
-"""Daily market-data loading, normalization, alignment, and basic statistics."""
+"""Daily bars from Yahoo and minute bars from an IB Gateway or Alpaca, in the shape research and
+trading read."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import replace
+import asyncio
+from collections.abc import Sequence
 from datetime import date, timedelta
-from typing import Literal, Protocol
+from itertools import batched
+from typing import Protocol
 
-import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
 import yfinance as yf
+from alpaca.common.exceptions import APIError
+from alpaca.data.enums import Adjustment, DataFeed
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.requests import StockBarsRequest
+from alpaca.data.timeframe import TimeFrame
+from ib_async import IB, BarData, util
 
+from tragent import ibkr
 from tragent.quant.models import (
+    STANDARD_COLUMNS,
     AlignedMarketData,
-    AssetStatistics,
-    DataQualityReport,
+    DataWarning,
     MarketData,
 )
+from tragent.quant.sessions import XNYS, bar_sessions, minute_sessions
 
-STANDARD_COLUMNS = ("open", "high", "low", "close", "volume")
-# Yahoo serves 1m bars only for the last 30 days, at most 8 calendar days per request.
-MINUTE_HISTORY_DAYS = 30
-MINUTE_REQUEST_DAYS = 8
-
-DateInput = date | str
-Downloader = Callable[..., pd.DataFrame]
+# IBKR answers a month of minute bars in one request within a few seconds.
+_SESSIONS_PER_REQUEST = 20
 
 
-class MarketDataError(ValueError):
-    """Market data could not be safely prepared for deterministic analysis."""
-
-
-class MarketDataDownloadError(MarketDataError):
-    """A transient provider download failed before data normalization."""
+class MarketDataDownloadError(Exception):
+    """A provider did not serve the bars this time."""
 
 
 class MarketDataProvider(Protocol):
-    """Minimal boundary used by later tools instead of importing yfinance."""
+    """Daily bars and corporate actions: from Yahoo, or from the cache in front of it."""
 
-    def get_daily_bars(
-        self,
-        symbol: str,
-        start_date: DateInput,
-        end_date: DateInput,
-    ) -> MarketData:
-        """Return normalized daily bars for an inclusive date range."""
+    def get_daily_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        """The symbol's adjusted bars of the sessions from ``start`` through ``end``."""
 
-    def get_minute_bars(
-        self,
-        symbol: str,
-        cutoff_date: DateInput,
-        session_count: int,
-    ) -> MarketData:
-        """Return completed XNYS regular-session minute bars before a cutoff date."""
+    def get_corporate_actions(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        """The symbol's ``dividend`` per share and ``split`` ratio on the ex-dates in the range."""
+
+
+class MinuteBarsProvider(Protocol):
+    """Minute bars of regular sessions: IBKR's through the cache, or Alpaca's."""
+
+    def get_minute_bars(self, symbol: str, cutoff_date: date, session_count: int) -> pd.DataFrame:
+        """The symbol's adjusted bars of the last sessions through ``cutoff_date``."""
 
 
 class YFinanceProvider:
-    """Load adjusted daily or minute bars from yfinance."""
+    """Adjusted daily bars, dividends and splits from Yahoo."""
 
-    def __init__(self, downloader: Downloader | None = None) -> None:
-        self._downloader = downloader
+    def get_daily_bars(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        bars = _download_days(symbol, start, end)
+        return bars.rename(columns=str.lower)[list(STANDARD_COLUMNS)]
 
-    def get_daily_bars(
-        self,
-        symbol: str,
-        start_date: DateInput,
-        end_date: DateInput,
-    ) -> MarketData:
-        """Download and normalize daily bars, treating both dates as inclusive."""
-
-        normalized_symbol = _normalize_symbol(symbol)
-        start = _parse_date(start_date, "start_date")
-        end = _parse_date(end_date, "end_date")
-        if start > end:
-            raise MarketDataError("start_date must be on or before end_date")
-
-        try:
-            exclusive_end = end + timedelta(days=1)
-        except OverflowError:
-            raise MarketDataError("end_date is outside the supported date range") from None
-
-        download = self._downloader or yf.download
-        try:
-            raw = download(
-                tickers=normalized_symbol,
-                start=start.isoformat(),
-                end=exclusive_end.isoformat(),
-                interval="1d",
-                auto_adjust=True,
-                actions=False,
-                threads=False,
-                progress=False,
-                multi_level_index=False,
-            )
-        except Exception:
-            raise MarketDataDownloadError(
-                f"Unable to download daily market data for {normalized_symbol}"
-            ) from None
-        if raw.empty:
-            raise MarketDataDownloadError(
-                f"Unable to download daily market data for {normalized_symbol}"
-            )
-
-        normalized = normalize_market_data(raw, normalized_symbol)
-        return _restrict_to_requested_dates(normalized, start, end)
-
-    def get_minute_bars(
-        self,
-        symbol: str,
-        cutoff_date: DateInput,
-        session_count: int,
-    ) -> MarketData:
-        """Download completed XNYS regular sessions through ``cutoff_date``."""
-
-        normalized_symbol = _normalize_symbol(symbol)
-        cutoff = _parse_date(cutoff_date, "cutoff_date")
-
-        calendar = xcals.get_calendar("XNYS")
-        now_utc = _current_utc_time()
-        earliest = (now_utc - timedelta(days=MINUTE_HISTORY_DAYS)).date() + timedelta(days=1)
-        available = calendar.sessions_in_range(earliest, cutoff)
-        completed = pd.DatetimeIndex(
-            [
-                session
-                for session in available
-                if calendar.session_close(session).tz_convert("UTC") <= now_utc
-            ]
-        )
-        if len(completed) < session_count:
-            raise MarketDataError(
-                "The requested completed XNYS sessions are not within Yahoo's "
-                f"last {MINUTE_HISTORY_DAYS} days of minute data"
-            )
-        sessions = completed[-session_count:]
-
-        chunks: list[list[pd.Timestamp]] = []
-        for session in sessions:
-            if chunks and (session - chunks[-1][0]).days < MINUTE_REQUEST_DAYS:
-                chunks[-1].append(session)
-            else:
-                chunks.append([session])
-
-        download = self._downloader or yf.download
-        raw_chunks: list[pd.DataFrame] = []
-        for chunk in chunks:
-            try:
-                raw = download(
-                    tickers=normalized_symbol,
-                    start=chunk[0].date().isoformat(),
-                    end=(chunk[-1].date() + timedelta(days=1)).isoformat(),
-                    interval="1m",
-                    auto_adjust=True,
-                    actions=False,
-                    threads=False,
-                    progress=False,
-                    prepost=False,
-                    multi_level_index=False,
-                )
-            except Exception:
-                raise MarketDataDownloadError(
-                    f"Unable to download minute market data for {normalized_symbol}"
-                ) from None
-            if raw.empty:
-                raise MarketDataDownloadError(
-                    f"Unable to download minute market data for {normalized_symbol}"
-                )
-            raw_chunks.append(raw)
-
-        normalized = normalize_market_data(
-            pd.concat(raw_chunks), normalized_symbol, bar_interval="1m"
-        )
-        pieces: list[pd.DataFrame] = []
-        labels: list[str] = []
-        warnings = list(normalized.quality.warnings)
-        for session in sessions:
-            session_label = pd.Timestamp(session).date().isoformat()
-            session_open = calendar.session_open(session).tz_convert("UTC")
-            session_close = calendar.session_close(session).tz_convert("UTC")
-            frame = normalized.bars.loc[
-                (normalized.bars.index >= session_open) & (normalized.bars.index < session_close)
-            ].copy()
-            expected_rows = int((session_close - session_open) / pd.Timedelta(minutes=1))
-            expected_last = session_close - pd.Timedelta(minutes=1)
-            if frame.empty or frame.index[0] != session_open or frame.index[-1] < expected_last:
-                raise MarketDataError(
-                    f"{normalized_symbol} has an incomplete regular session on {session_label}"
-                )
-            if len(frame) < expected_rows:
-                warnings.append(
-                    f"{normalized_symbol}: {session_label} is missing "
-                    f"{expected_rows - len(frame)} regular-session minute bar(s)"
-                )
-            pieces.append(frame)
-            labels.extend([session_label] * len(frame))
-
-        bars = pd.concat(pieces).sort_index(kind="stable")
-        quality = replace(
-            normalized.quality,
-            valid_rows=len(bars),
-            start_date=pd.Timestamp(bars.index[0]),
-            end_date=pd.Timestamp(bars.index[-1]),
-            warnings=tuple(warnings[:20]),
-        )
-        return MarketData(
-            symbol=normalized_symbol,
-            bars=bars,
-            quality=quality,
-            bar_interval="1m",
-            session_labels=tuple(labels),
-        )
+    def get_corporate_actions(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        bars = _download_days(symbol, start, end, actions=True)
+        actions = bars[["Dividends", "Stock Splits"]].set_axis(["dividend", "split"], axis=1)
+        return actions[(actions != 0).any(axis=1)]
 
 
-def latest_completed_us_market_session() -> date:
-    """Return the most recent XNYS session whose regular close has passed."""
-
-    now_utc = _current_utc_time()
-    calendar = xcals.get_calendar("XNYS")
-    session = calendar.date_to_session(now_utc.date(), direction="previous")
-    if calendar.session_close(session) > now_utc:
-        session = calendar.previous_session(session)
-    return pd.Timestamp(session).date()
-
-
-def _current_utc_time() -> pd.Timestamp:
-    """Return the current instant used to exclude an open XNYS session."""
-
-    return pd.Timestamp.now(tz="UTC")
-
-
-def normalize_market_data(
-    raw: pd.DataFrame,
-    symbol: str,
-    *,
-    bar_interval: Literal["1d", "1m"] = "1d",
-) -> MarketData:
-    """Convert one-symbol yfinance output into the canonical bar contract."""
-
-    normalized_symbol = _normalize_symbol(symbol)
-    # Downloads pass multi_level_index=False, so yfinance names its columns Open ... Volume.
-    bars = raw.rename(columns=str.lower).loc[:, list(STANDARD_COLUMNS)]
-    bars.index = _normalize_date_index(bars.index, intraday=bar_interval == "1m")
-
-    duplicate_rows = int(bars.index.duplicated(keep="last").sum())
-    if duplicate_rows:
-        bars = bars.loc[~bars.index.duplicated(keep="last")]
-    bars = bars.sort_index(kind="stable")
-
-    missing_value_counts = {column: int(bars[column].isna().sum()) for column in STANDARD_COLUMNS}
-    required_values = bars[["open", "close"]].to_numpy(dtype=float, na_value=np.nan)
-    invalid_prices = (~np.isfinite(required_values)).any(axis=1) | (required_values <= 0).any(
-        axis=1
+def _download_days(symbol: str, start: date, end: date, *, actions: bool = False) -> pd.DataFrame:
+    bars = yf.download(
+        tickers=yahoo_symbol(symbol),
+        start=start.isoformat(),
+        end=(end + timedelta(days=1)).isoformat(),
+        auto_adjust=True,
+        actions=actions,
+        threads=False,
+        progress=False,
+        multi_level_index=False,
     )
-    invalid_price_rows = int(invalid_prices.sum())
-    if invalid_price_rows:
-        bars = bars.loc[~invalid_prices]
-
-    warnings: list[str] = []
-    if duplicate_rows:
-        warnings.append(
-            f"{normalized_symbol}: removed {duplicate_rows} duplicate date row(s), keeping last"
-        )
-    nonzero_missing = {column: count for column, count in missing_value_counts.items() if count > 0}
-    if nonzero_missing:
-        detail = ", ".join(f"{column}={count}" for column, count in nonzero_missing.items())
-        warnings.append(f"{normalized_symbol}: missing values detected ({detail})")
-    if invalid_price_rows:
-        warnings.append(
-            f"{normalized_symbol}: removed {invalid_price_rows} row(s) with invalid open/close"
-        )
-
-    if len(bars) < 2:
-        unit = "daily bars" if bar_interval == "1d" else "minute bars"
-        raise MarketDataError(
-            f"{normalized_symbol} has fewer than two valid {unit} after normalization"
-        )
-
-    quality = DataQualityReport(
-        symbol=normalized_symbol,
-        valid_rows=len(bars),
-        start_date=pd.Timestamp(bars.index[0]),
-        end_date=pd.Timestamp(bars.index[-1]),
-        duplicate_rows_removed=duplicate_rows,
-        missing_value_counts=missing_value_counts,
-        invalid_price_rows_removed=invalid_price_rows,
-        warnings=tuple(warnings),
-        is_valid=True,
-    )
-    return MarketData(
-        symbol=normalized_symbol,
-        bars=bars,
-        quality=quality,
-        bar_interval=bar_interval,
-    )
+    # yfinance logs why a download failed, and answers it with no bars.
+    if bars.empty:
+        raise MarketDataDownloadError(f"Yahoo did not serve {symbol} from {start} to {end}")
+    return bars
 
 
-def align_market_data(asset: MarketData, benchmark: MarketData) -> AlignedMarketData:
-    """Align an asset and benchmark to exactly the same common trading dates."""
+def yahoo_symbol(symbol: str) -> str:
+    """Yahoo writes a share class after a hyphen: BRK.B is its BRK-B."""
 
-    common_dates = asset.bars.index.intersection(benchmark.bars.index).sort_values()
-    if len(common_dates) < 2:
-        raise MarketDataError(
-            f"{asset.symbol} and {benchmark.symbol} have fewer than two common trading days"
-        )
-
-    aligned_asset_bars = asset.bars.loc[common_dates].copy()
-    aligned_benchmark_bars = benchmark.bars.loc[common_dates].copy()
-    start_date = pd.Timestamp(common_dates[0])
-    end_date = pd.Timestamp(common_dates[-1])
-
-    asset_removed = len(asset.bars) - len(common_dates)
-    benchmark_removed = len(benchmark.bars) - len(common_dates)
-
-    asset_warnings = list(asset.quality.warnings)
-    benchmark_warnings = list(benchmark.quality.warnings)
-    alignment_warnings: list[str] = []
-    if asset_removed:
-        warning = f"{asset.symbol}: alignment removed {asset_removed} non-common trading day(s)"
-        asset_warnings.append(warning)
-        alignment_warnings.append(warning)
-    if benchmark_removed:
-        warning = (
-            f"{benchmark.symbol}: alignment removed {benchmark_removed} non-common trading day(s)"
-        )
-        benchmark_warnings.append(warning)
-        alignment_warnings.append(warning)
-
-    aligned_asset = MarketData(
-        symbol=asset.symbol,
-        bars=aligned_asset_bars,
-        quality=replace(
-            asset.quality,
-            valid_rows=len(common_dates),
-            start_date=start_date,
-            end_date=end_date,
-            warnings=tuple(asset_warnings),
-        ),
-    )
-    aligned_benchmark = MarketData(
-        symbol=benchmark.symbol,
-        bars=aligned_benchmark_bars,
-        quality=replace(
-            benchmark.quality,
-            valid_rows=len(common_dates),
-            start_date=start_date,
-            end_date=end_date,
-            warnings=tuple(benchmark_warnings),
-        ),
-    )
-    return AlignedMarketData(
-        asset=aligned_asset,
-        benchmark=aligned_benchmark,
-        warnings=tuple(alignment_warnings),
-    )
+    return symbol.replace(".", "-")
 
 
-def calculate_asset_statistics(data: MarketData) -> AssetStatistics:
-    """Calculate deterministic close-to-close statistics without downloading data."""
+def download_minutes(
+    address: tuple[str, int], symbol: str, sessions: pd.DatetimeIndex
+) -> pd.DataFrame:
+    """``request_minutes`` over a connection of its own to the IB Gateway at an address."""
 
-    close = data.bars["close"].astype(float)
-    growth = float(close.iloc[-1] / close.iloc[0])
-    total_return = growth - 1.0
-    bar_returns = close.pct_change(fill_method=None).iloc[1:]
-    if data.bar_interval == "1d":
-        periods = len(close) - 1
-        annualized_return = float(growth ** (252.0 / periods) - 1.0)
-        annualized_volatility = (
-            None if len(bar_returns) < 2 else float(bar_returns.std(ddof=1) * np.sqrt(252.0))
-        )
-    else:
-        annualized_return = None
-        annualized_volatility = None
+    async def download() -> pd.DataFrame:
+        with await ibkr.connect(*address) as ib:
+            return await request_minutes(ib, symbol, sessions)
 
-    normalized_equity = close / close.iloc[0]
-    drawdown = normalized_equity / normalized_equity.cummax() - 1.0
-    max_drawdown = float(drawdown.min())
-
-    numeric_results = (total_return, max_drawdown)
-    if (
-        not all(np.isfinite(value) for value in numeric_results)
-        or (annualized_return is not None and not np.isfinite(annualized_return))
-        or (annualized_volatility is not None and not np.isfinite(annualized_volatility))
-    ):
-        raise MarketDataError(f"{data.symbol} statistics produced a non-finite result")
-
-    return AssetStatistics(
-        symbol=data.symbol,
-        observations=len(close),
-        start_date=pd.Timestamp(close.index[0]),
-        end_date=pd.Timestamp(close.index[-1]),
-        total_return=total_return,
-        annualized_return=annualized_return,
-        annualized_volatility=annualized_volatility,
-        max_drawdown=max_drawdown,
-    )
-
-
-def _normalize_date_index(index: pd.Index, *, intraday: bool) -> pd.DatetimeIndex:
-    normalized = pd.DatetimeIndex(index)
-    if intraday:
-        if normalized.tz is None:
-            normalized = normalized.tz_localize("America/New_York")
-        return normalized.tz_convert("UTC")
-    if normalized.tz is not None:
-        normalized = normalized.tz_localize(None)
-    return normalized.normalize()
-
-
-def _restrict_to_requested_dates(data: MarketData, start: date, end: date) -> MarketData:
-    start_timestamp = pd.Timestamp(start)
-    end_timestamp = pd.Timestamp(end)
-    within_range = (data.bars.index >= start_timestamp) & (data.bars.index <= end_timestamp)
-    bars = data.bars.loc[within_range].copy()
-    if len(bars) < 2:
-        raise MarketDataError(
-            f"{data.symbol} has fewer than two valid daily bars in the requested date range"
-        )
-
-    removed = len(data.bars) - len(bars)
-    warnings = list(data.quality.warnings)
-    if removed:
-        warnings.append(f"{data.symbol}: ignored {removed} row(s) outside the requested range")
-    quality = replace(
-        data.quality,
-        valid_rows=len(bars),
-        start_date=pd.Timestamp(bars.index[0]),
-        end_date=pd.Timestamp(bars.index[-1]),
-        warnings=tuple(warnings),
-    )
-    return MarketData(symbol=data.symbol, bars=bars, quality=quality)
-
-
-def _normalize_symbol(symbol: str) -> str:
-    return symbol.strip().upper()
-
-
-def _parse_date(value: DateInput, field_name: str) -> date:
-    if isinstance(value, date):
-        return value
     try:
-        return date.fromisoformat(value)
-    except ValueError:
-        raise MarketDataError(f"{field_name} must be an ISO date in YYYY-MM-DD format") from None
+        return asyncio.run(download())
+    except OSError as error:
+        raise MarketDataDownloadError(f"The IB Gateway did not serve {symbol}") from error
+
+
+async def request_minutes(ib: IB, symbol: str, sessions: pd.DatetimeIndex) -> pd.DataFrame:
+    """Split-adjusted minute bars of these consecutive completed sessions.
+
+    Bars of past sessions need no market-data subscription: without one IBKR serves them only
+    about 15 minutes late.
+    """
+
+    frames = []
+    for chunk in batched(sessions, _SESSIONS_PER_REQUEST):
+        bars = await ib.reqHistoricalDataAsync(
+            ibkr.stock(symbol),
+            endDateTime=XNYS.session_close(chunk[-1]).to_pydatetime(),
+            # IBKR counts a duration's days in sessions.
+            durationStr=f"{len(chunk)} D",
+            barSizeSetting="1 min",
+            whatToShow="TRADES",
+            useRTH=True,
+            formatDate=2,
+        )
+        if not bars:
+            raise MarketDataDownloadError(f"IBKR has no minute bars of {symbol}")
+        frames.append(minute_frame(bars))
+    return pd.concat(frames)
+
+
+class AlpacaMinuteBars:
+    """Adjusted minute bars from Alpaca, whose free key reads all exchanges 15 minutes late."""
+
+    def __init__(self, api_key: str, secret_key: str) -> None:
+        self._client = StockHistoricalDataClient(api_key, secret_key)
+
+    def get_minute_bars(self, symbol: str, cutoff_date: date, session_count: int) -> pd.DataFrame:
+        sessions = minute_sessions(cutoff_date, session_count)
+        request = StockBarsRequest(
+            symbol_or_symbols=symbol,
+            timeframe=TimeFrame.Minute,
+            start=XNYS.session_open(sessions[0]),
+            end=XNYS.session_close(sessions[-1]),
+            adjustment=Adjustment.ALL,
+            feed=DataFeed.SIP,
+        )
+        try:
+            bars = self._client.get_stock_bars(request).df
+        except (APIError, OSError) as error:
+            raise MarketDataDownloadError(f"Alpaca did not serve {symbol}") from error
+        if bars.empty:
+            raise MarketDataDownloadError(f"Alpaca has no minute bars of {symbol}")
+        return regular_sessions(_fill_quiet_minutes(bars.loc[symbol], sessions), sessions)
+
+
+def _fill_quiet_minutes(bars: pd.DataFrame, sessions: pd.DatetimeIndex) -> pd.DataFrame:
+    """Repeat the last close through the minutes without a trade, as IBKR's bars do."""
+
+    minutes = XNYS.sessions_minutes(sessions[0], sessions[-1])
+    bars = bars[list(STANDARD_COLUMNS)].astype(float).reindex(minutes)
+    prices = dict.fromkeys(("open", "high", "low", "close"), bars["close"].ffill())
+    return bars.fillna(prices | {"volume": 0.0}).dropna()
+
+
+def minute_frame(bars: Sequence[BarData]) -> pd.DataFrame:
+    """IBKR bars as the numeric, minute-indexed frame used by research and trading."""
+    return util.pandasDf(bars, labels=["date", *STANDARD_COLUMNS]).set_index("date").astype(float)
+
+
+def regular_sessions(bars: pd.DataFrame, sessions: pd.DatetimeIndex) -> pd.DataFrame:
+    """The minute bars of exactly these consecutive sessions, each of which must run from its open
+    to its close."""
+
+    bars = bars[bars.index.isin(XNYS.sessions_minutes(sessions[0], sessions[-1]))]
+    ends = pd.concat([XNYS.first_minutes[sessions], XNYS.last_minutes[sessions]])
+    incomplete = ends[~ends.isin(bars.index)]
+    if len(incomplete):
+        raise ValueError(f"the regular session of {incomplete.index[0].date()} is incomplete")
+    return bars
+
+
+def adjust_for_dividends(bars: pd.DataFrame, dividends: pd.Series) -> pd.DataFrame:
+    """Scale the prices before each ex-date by the share of the previous close the dividend
+    took, as Yahoo adjusts daily bars, so a position held across it earns the dividend."""
+
+    sessions = bar_sessions(bars)
+    closes = bars["close"].to_numpy()
+    factor = np.ones(len(bars))
+    for ex_date, dividend in dividends[dividends > 0].items():
+        before = sessions < ex_date
+        # An ex-date on the first session has no earlier bar to adjust.
+        if before.any():
+            factor[before] *= 1 - dividend / closes[before][-1]
+    prices = ("open", "high", "low", "close")
+    return bars.assign(**{name: bars[name] * factor for name in prices})
+
+
+def minute_study(symbol: str, bars: pd.DataFrame, training_sessions: int) -> AlignedMarketData:
+    """A stock's minute bars, which train on their first sessions and test on the rest."""
+
+    sessions = bar_sessions(bars)
+    missing = XNYS.sessions_minutes_count(sessions[0], sessions[-1]) - len(bars)
+    warning = DataWarning("minute_bars_missing", symbol=symbol, count=missing)
+    return AlignedMarketData(
+        asset=MarketData(symbol, bars),
+        training_sessions=training_sessions,
+        warnings=(warning,) if missing else (),
+    )
+
+
+def daily_study(asset: MarketData, benchmark: MarketData | None) -> AlignedMarketData:
+    """A stock's daily bars, and its benchmark's over the trading days both have."""
+
+    if benchmark is None:
+        return AlignedMarketData(asset)
+    common = asset.bars.index.intersection(benchmark.bars.index)
+    warnings = [
+        DataWarning("alignment_removed", symbol=market.symbol, count=removed)
+        for market in (asset, benchmark)
+        if (removed := len(market.bars) - len(common))
+    ]
+    if asset.symbol == benchmark.symbol:
+        warnings.append(DataWarning("same_asset_and_benchmark", symbol=asset.symbol))
+    return AlignedMarketData(
+        asset=MarketData(asset.symbol, asset.bars.loc[common]),
+        benchmark=MarketData(benchmark.symbol, benchmark.bars.loc[common]),
+        warnings=tuple(warnings),
+    )

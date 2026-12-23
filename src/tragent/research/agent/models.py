@@ -1,37 +1,23 @@
-"""Compact JSON-facing contracts for the Milestone 2 Research Agent."""
+"""Compact JSON-facing contracts for the Research and Critic Agents."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict
 from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    StrictFloat,
-    StrictInt,
-    StringConstraints,
-    field_validator,
-    model_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from tragent.quant import (
-    BacktestCosts,
-    FinalEvaluation,
-    PerformanceMetrics,
-    StrategyName,
-    TrainingEvaluation,
-)
 from tragent.quant.models import (
-    INTRADAY_RSI_BASELINE,
-    INTRADAY_RSI_STRATEGIES,
-    INTRADAY_RSI_VARIANTS,
+    BacktestCosts,
+    BarInterval,
+    BorrowFee,
+    DataWarning,
+    Direction,
+    StrategyName,
+    Symbol,
+    TradingCost,
 )
 
-type BarInterval = Literal["1d", "1m"]
 type RequestIssue = Literal[
     "ambiguous_fields",
     "unsupported_request",
@@ -39,7 +25,7 @@ type RequestIssue = Literal[
 ]
 type ObservationStatus = Literal["success", "rejected", "error"]
 type ContextSourceType = Literal["official", "news", "community"]
-type ResearchStatus = Literal[
+ResearchStatus = Literal[
     "selected",
     "no_strategy",
     "critic_rejected",
@@ -48,348 +34,219 @@ type ResearchStatus = Literal[
 ]
 type ResearchOutcome = Literal["selected", "no_strategy"]
 type CriticVerdict = Literal["accept", "revise", "reject"]
+# Before the lock, the Critic locks the proposed candidate or asks for more research.
+type LockVerdict = Literal["accept", "revise"]
 type Fingerprint = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
-type FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
-type MetricName = Annotated[str, StringConstraints(min_length=1, max_length=64)]
-type MetricValue = StrictInt | Annotated[StrictFloat, Field(allow_inf_nan=False)] | None
-type Metrics = Annotated[dict[MetricName, MetricValue], Field(max_length=32)]
-type Symbol = Annotated[
-    str, StringConstraints(strip_whitespace=True, to_upper=True, min_length=1, max_length=32)
-]
-# Model-written prose: conclusions and summaries, revision requests, and list entries.
+type Metrics = dict[str, int | float | None]
+# Prose a model or the user wrote.
 type LongText = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2_000)
 ]
-type RevisionText = Annotated[
-    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1_000)
-]
-type Note = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
-type WarningText = Annotated[str, StringConstraints(max_length=300)]
-type EvidenceId = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 # Half the 2,000-character request, so an answer always fits beside the original request.
 type ClarificationAnswer = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1_000)
 ]
 
-# Yahoo serves 1m bars for about the last 30 calendar days, roughly 20 XNYS sessions.
-MAX_MINUTE_SESSIONS = 20
-_MAX_AGENT_STEPS = 40
-_MAX_TOOL_CALLS = 30
-_MAX_TRAINING_BACKTESTS = 11
-_MAX_OBSERVATION_JSON = 6_000
-_TRUNCATION_WARNING = "Observation text was truncated to safety limits."
-_PERFORMANCE_METRIC_NAMES = frozenset(
-    {
-        "total_return",
-        "annualized_return",
-        "annualized_volatility",
-        "sharpe_ratio",
-        "max_drawdown",
-        "trade_count",
-        "turnover",
-        "asset_buy_and_hold_return",
-        "benchmark_return",
-    }
-)
+# About nine months of XNYS sessions.
+MAX_MINUTE_SESSIONS = 180
+# Each Critic review round's budget.
+MAX_CRITIC_AGENT_STEPS = 10
+MAX_CRITIC_TOOL_CALLS = 8
+# Proposals the Critic reviews before each round's lock; the last one is locked.
+MAX_LOCK_REVIEWS = 3
+# Drafts the Critic reviews; the last one is accepted or rejected.
+MAX_DRAFT_REVIEWS = 2
+
+
+DrawdownLimit = Annotated[float, Field(ge=0, lt=1)]
 
 
 class _FrozenContract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+# The Goal Parser's benchmark_symbol for a daily request that drops the benchmark.
+NO_BENCHMARK = "NONE"
+
+
 class GoalDraft(BaseModel):
-    """Bounded partial goal used only by parsing and HITL clarification."""
+    """What the user has stated of a goal so far."""
 
     model_config = ConfigDict(extra="forbid")
 
-    symbol: str | None = None
+    symbol: str | None = Field(default=None, description="The ticker of the stock or ETF.")
     bar_interval: BarInterval | None = None
-    start_date: str | None = None
-    end_date: str | None = None
-    training_sessions: int | None = Field(default=None, ge=1)
-    test_sessions: int | None = Field(default=None, ge=1)
-    allowed_strategies: list[StrategyName] | None = Field(default=None, max_length=6)
-    max_drawdown_limit: FiniteFloat | None = None
-    position_tranches: int | None = Field(default=None, ge=1, le=20)
-    transaction_cost_bps: FiniteFloat | None = None
-    slippage_bps: FiniteFloat | None = None
-    benchmark_symbol: str | None = None
-    request_issue: RequestIssue | None = None
+    direction: Direction | None = Field(
+        default=None, description="The side to trade: long, short, or both."
+    )
+    start_date: date | None = Field(default=None, description="The first day of a daily study.")
+    end_date: date | None = Field(
+        default=None,
+        description="The last day of a daily study, or the latest day a minute study may use.",
+    )
+    training_sessions: int | None = Field(
+        default=None, ge=1, description="Sessions in a minute study's in-sample (training) segment."
+    )
+    test_sessions: int | None = Field(
+        default=None, ge=1, description="Sessions in a minute study's out-of-sample (test) segment."
+    )
+    allowed_strategies: list[StrategyName] | None = Field(
+        default=None,
+        max_length=4,
+        description="rule, the strategies the Research Agent writes on either bar interval, covers "
+        "any indicator or trading idea that reads only the stock's own price and volume, the VIX, "
+        "and the 10-year Treasury yield. The other three are ready-made for 1m bars, where a "
+        "request may name them: intraday_rsi, the baseline, exits on RSI, rsi_vwap_exit at VWAP, "
+        "and rsi_price_exit at either, by its entry price.",
+    )
+    max_drawdown_limit: DrawdownLimit | None = Field(
+        default=None, description="The deepest fall allowed, as a fraction: 15% is 0.15."
+    )
+    transaction_cost_bps: TradingCost | None = Field(
+        default=None, description="In basis points of the traded value: 1% is 100."
+    )
+    slippage_bps: TradingCost | None = Field(
+        default=None, description="In basis points of the traded value."
+    )
+    borrow_bps: BorrowFee | None = Field(
+        default=None, description="The yearly fee to borrow shares for a short, in basis points."
+    )
+    avoid_earnings: bool | None = Field(
+        default=None, description="Hold no position over the company's earnings releases."
+    )
+    avoid_fed_decisions: bool | None = Field(
+        default=None, description="Hold no position over the Federal Reserve's rate decisions."
+    )
+    benchmark_symbol: str | None = Field(
+        default=None,
+        description="The US stock or ETF a daily study compares its return with, which no strategy "
+        f"reads, or {NO_BENCHMARK} when the user wants none.",
+    )
+    request_issue: RequestIssue | None = Field(
+        default=None,
+        description="What keeps the request from becoming a goal: ambiguous_fields, wording with "
+        "more than one reading, such as a cost without its unit; unsupported_request, a finance "
+        "goal other than such a study, or an idea on data no strategy reads; unrelated_request, "
+        "text that is not equity research. A field the request leaves out is not an issue.",
+    )
+    # Shown to the user, so a mistaken issue is plain to see and a real one says what to change.
+    request_issue_detail: str | None = Field(
+        default=None,
+        description="With a request_issue, one short English sentence naming the part at issue.",
+    )
 
-
-def with_matched_baseline(strategies: Sequence[object]) -> tuple[object, ...]:
-    """Deduplicate a strategy scope; fixed RSI exit variants carry their intraday_rsi baseline."""
-    scope: list[object] = []
-    for name in strategies:
-        if name not in scope:
-            scope.append(name)
-    if INTRADAY_RSI_BASELINE not in scope and any(name in INTRADAY_RSI_VARIANTS for name in scope):
-        scope.append(INTRADAY_RSI_BASELINE)
-    return tuple(scope)
+    @property
+    def benchmark(self) -> str | None:
+        """The benchmark symbol, or None when the request dropped it."""
+        return None if self.benchmark_symbol == NO_BENCHMARK else self.benchmark_symbol
 
 
 class ResearchGoal(_FrozenContract):
-    """A structured research goal that has already been confirmed by the user."""
+    """The research goal the user confirmed.
+
+    A daily study covers ``start_date`` through ``end_date``; a minute study covers the last
+    ``training_sessions`` + ``test_sessions`` sessions up to ``end_date``, without a benchmark.
+    """
 
     objective: LongText
     symbol: Symbol
-    bar_interval: BarInterval = "1d"
+    bar_interval: BarInterval
+    direction: Direction
     start_date: date | None = None
-    end_date: date | None = None
-    training_sessions: int | None = Field(default=None, ge=1, strict=True)
-    test_sessions: int | None = Field(default=None, ge=1, strict=True)
-    benchmark_symbol: Symbol | None = "SPY"
-    allowed_strategies: tuple[StrategyName, ...] = Field(min_length=1)
-    max_drawdown_limit: Annotated[FiniteFloat, Field(ge=0, lt=1)] | None = None
-    costs: BacktestCosts = Field(default_factory=BacktestCosts)
-    position_tranches: int = Field(default=5, ge=1, le=20, strict=True)
-
-    @field_validator("allowed_strategies")
-    @classmethod
-    def add_matched_baseline(cls, value: tuple[StrategyName, ...]) -> tuple[StrategyName, ...]:
-        return with_matched_baseline(value)  # type: ignore[return-value]
-
-    @model_validator(mode="after")
-    def validate_timeframe_fields(self) -> ResearchGoal:
-        if self.bar_interval == "1d":
-            if any(name in INTRADAY_RSI_STRATEGIES for name in self.allowed_strategies):
-                raise ValueError("intraday RSI policies require 1m bars")
-            if self.start_date is None or self.end_date is None:
-                raise ValueError("daily goals require start_date and end_date")
-            if self.start_date > self.end_date:
-                raise ValueError("start_date must be on or before end_date")
-            if self.training_sessions is not None or self.test_sessions is not None:
-                raise ValueError("daily goals must not contain session counts")
-            if self.benchmark_symbol is None:
-                raise ValueError("daily goals require a benchmark symbol")
-            return self
-
-        if self.start_date is not None:
-            raise ValueError("minute goals must not contain start_date")
-        if self.end_date is None:
-            raise ValueError("minute goals require a historical cutoff date")
-        if self.training_sessions is None or self.test_sessions is None:
-            raise ValueError("minute goals require training and test session counts")
-        if self.training_sessions + self.test_sessions > MAX_MINUTE_SESSIONS:
-            raise ValueError(f"minute goals cover at most {MAX_MINUTE_SESSIONS} sessions")
-        if self.benchmark_symbol is not None:
-            raise ValueError("minute goals do not use a benchmark symbol")
-        return self
+    end_date: date
+    training_sessions: int | None = None
+    test_sessions: int | None = None
+    benchmark_symbol: Symbol | None = None
+    allowed_strategies: tuple[StrategyName, ...]
+    max_drawdown_limit: DrawdownLimit | None = None
+    costs: BacktestCosts
+    # Every backtest and the deployment hold nothing over these events (see quant.events).
+    avoid_earnings: bool
+    avoid_fed_decisions: bool
 
 
 class AgentBudget(_FrozenContract):
-    """Hard-bounded Agent budgets; callers may only lower the defaults."""
+    """The Research Agent's budgets for one task."""
 
-    max_agent_steps: int = Field(default=_MAX_AGENT_STEPS, ge=1, le=_MAX_AGENT_STEPS, strict=True)
-    max_tool_calls: int = Field(default=_MAX_TOOL_CALLS, ge=1, le=_MAX_TOOL_CALLS, strict=True)
-    max_training_backtests: int = Field(
-        default=_MAX_TRAINING_BACKTESTS,
-        ge=1,
-        le=_MAX_TRAINING_BACKTESTS,
-        strict=True,
-    )
-
-    @model_validator(mode="after")
-    def validate_budget_relationships(self) -> AgentBudget:
-        if self.max_tool_calls > self.max_agent_steps:
-            raise ValueError("max_tool_calls must not exceed max_agent_steps")
-        return self
+    max_agent_steps: int = 90
+    max_tool_calls: int = 75
+    max_training_backtests: int = 24
 
 
 class MarketContextEvidence(_FrozenContract):
-    """One bounded external source excerpt returned by the context Tool."""
+    """One external source excerpt returned by the context Tool."""
 
-    id: str = Field(min_length=1, max_length=128)
+    id: str
     source_type: ContextSourceType
-    source: str = Field(min_length=1, max_length=64)
-    title: str = Field(min_length=1, max_length=250)
-    excerpt: str = Field(min_length=1, max_length=600)
-    published_at: str = Field(min_length=1, max_length=64)
-    url: str = Field(min_length=1, max_length=500)
+    source: str
+    title: str
+    excerpt: str
+    published_at: str
+    # IBKR's news has no link.
+    url: str | None
 
 
 class ToolObservation(_FrozenContract):
-    """A bounded Tool result safe to return to the model."""
+    """A Tool result returned to the model."""
 
-    tool_name: str = Field(min_length=1, max_length=64)
     status: ObservationStatus
-    summary: str = ""
-    identifiers: dict[
-        Annotated[str, StringConstraints(min_length=1, max_length=64)],
-        Annotated[str, StringConstraints(max_length=128)],
-    ] = Field(default_factory=dict, max_length=4)
-    metrics: Metrics = Field(default_factory=dict)
-    warnings: tuple[str, ...] = ()
-    evidence: tuple[MarketContextEvidence, ...] = Field(default=(), max_length=8)
+    summary: str
+    identifiers: dict[str, str] = {}
+    metrics: Metrics = {}
+    warnings: tuple[DataWarning, ...] = ()
+    evidence: tuple[MarketContextEvidence, ...] = ()
 
-    @model_validator(mode="before")
     @classmethod
-    def trim_optional_text(cls, value: Mapping[str, object]) -> dict[str, object]:
-        prepared = dict(value)
-        summary = prepared.get("summary", "")
-        warnings = list(prepared.get("warnings", ()))
-        truncated = len(summary) > 800 or len(warnings) > 10 or any(len(w) > 300 for w in warnings)
-        prepared["summary"] = _truncate(summary, 800)
-        warnings = [_truncate(warning, 300) for warning in warnings[:10]]
-        if truncated:
-            warnings = _append_truncation_warning(warnings)
-        prepared["warnings"] = tuple(warnings)
-        return prepared
+    def success(cls, summary: str, **fields: object) -> ToolObservation:
+        return cls(status="success", summary=summary, **fields)
 
-    @model_validator(mode="after")
-    def enforce_total_json_limit(self) -> ToolObservation:
-        if len(self.model_dump_json()) > _MAX_OBSERVATION_JSON:
-            raise ValueError(
-                f"ToolObservation JSON must not exceed {_MAX_OBSERVATION_JSON} characters"
-            )
-        return self
+    @classmethod
+    def rejected(cls, summary: str) -> ToolObservation:
+        """A call the Tool refused, saying why, so the model can correct it."""
 
-    def to_compact_json(self) -> str:
-        """Return the bounded JSON representation consumed by ToolMessage."""
+        return cls(status="rejected", summary=summary)
 
-        return self.model_dump_json()
+    @classmethod
+    def error(cls, summary: str) -> ToolObservation:
+        """A call that failed for a reason outside the model's arguments."""
 
-
-class BudgetUsage(_FrozenContract):
-    """Counters copied into the final result."""
-
-    agent_steps: int = Field(default=0, ge=0, le=_MAX_AGENT_STEPS, strict=True)
-    tool_calls: int = Field(default=0, ge=0, le=_MAX_TOOL_CALLS, strict=True)
-    training_backtests: int = Field(default=0, ge=0, le=_MAX_TRAINING_BACKTESTS, strict=True)
-
-
-def performance_metrics_dict(metrics: PerformanceMetrics) -> dict[str, int | float | None]:
-    """Copy trusted quantitative metrics into an Agent-facing mapping."""
-
-    return asdict(metrics)
-
-
-def evaluation_warnings(
-    evaluation: TrainingEvaluation | FinalEvaluation,
-    *,
-    include_test: bool,
-) -> tuple[str, ...]:
-    """Collect bounded warnings exposed by an Agent observation or result."""
-
-    collected = [
-        *evaluation.asset_quality.warnings,
-        *evaluation.warnings,
-        *evaluation.training.warnings,
-    ]
-    if evaluation.benchmark_quality is not None:
-        collected.extend(evaluation.benchmark_quality.warnings)
-    if include_test and isinstance(evaluation, FinalEvaluation):
-        collected.extend(evaluation.test.warnings)
-    return safe_warnings(collected)
-
-
-def safe_warnings(values: Sequence[str]) -> tuple[str, ...]:
-    """Bound and deduplicate warnings before constructing strict Agent contracts."""
-
-    result: list[str] = []
-    for value in values:
-        safe = _truncate(value, 300)
-        if safe not in result:
-            result.append(safe)
-        if len(result) == 10:
-            break
-    return tuple(result)
+        return cls(status="error", summary=summary)
 
 
 class ResearchDraft(_FrozenContract):
     """A frozen Research submission awaiting independent Critic review."""
 
     outcome: ResearchOutcome
-    selected_fingerprint: Fingerprint
-    conclusion: LongText
-    limitations: tuple[Note, ...] = Field(default=(), max_length=10)
-    market_context_summary: LongText | None = None
-    cited_evidence_ids: tuple[EvidenceId, ...] = Field(default=(), max_length=8)
+    selected_fingerprint: str
+    conclusion: str
+    limitations: tuple[str, ...]
+    market_context_summary: LongText
+    cited_evidence_ids: tuple[str, ...]
 
 
 class CriticReview(_FrozenContract):
-    """One bounded, evidence-grounded Critic verdict."""
+    """One evidence-grounded Critic verdict."""
 
     verdict: CriticVerdict
-    summary: LongText
-    issues: tuple[Note, ...] = Field(default=(), max_length=8)
-    required_revision: RevisionText | None = None
+    summary: str
+    issues: tuple[str, ...]
+    required_revision: str | None
 
-    @model_validator(mode="after")
-    def validate_revision_relationship(self) -> CriticReview:
-        if self.verdict == "revise" and self.required_revision is None:
-            raise ValueError("revise verdict requires required_revision")
-        if self.verdict != "revise" and self.required_revision is not None:
-            raise ValueError("only revise verdict accepts required_revision")
-        return self
+
+# Why a run ended without an accepted result; the Web app words each one.
+type StopReason = Literal[
+    "no_strategy",
+    "critic_rejected",
+    "market_data_download_failed",
+    "market_data_invalid",
+    "tool_budget_exhausted",
+    "step_budget_exhausted",
+    "critic_budget_exhausted",
+]
 
 
 class ResearchResult(_FrozenContract):
-    """The structured terminal result produced by the Research Agent."""
+    """How a research run ended; the report holds its evidence."""
 
     status: ResearchStatus
-    selected_fingerprint: Fingerprint | None = None
-    evaluated_fingerprint: Fingerprint | None = None
-    training_metrics: Metrics = Field(default_factory=dict)
-    test_metrics: Metrics = Field(default_factory=dict)
-    conclusion: LongText
-    stop_reason: LongText | None = None
-    warnings: tuple[WarningText, ...] = Field(default=(), max_length=10)
-    limitations: tuple[Note, ...] = Field(default=(), max_length=10)
-    budget_usage: BudgetUsage = Field(default_factory=BudgetUsage)
-
-    @field_validator("training_metrics", "test_metrics")
-    @classmethod
-    def metrics_are_complete(cls, value: dict[str, MetricValue]) -> dict[str, MetricValue]:
-        if value and frozenset(value) != _PERFORMANCE_METRIC_NAMES:
-            raise ValueError("result metrics must contain the complete performance metric set")
-        return value
-
-    @model_validator(mode="after")
-    def validate_status_contract(self) -> ResearchResult:
-        if self.status == "selected":
-            if self.selected_fingerprint is None:
-                raise ValueError("selected result requires selected_fingerprint")
-            if self.evaluated_fingerprint != self.selected_fingerprint:
-                raise ValueError("selected and evaluated fingerprints must match")
-            if not self.training_metrics or not self.test_metrics:
-                raise ValueError("selected result requires training and test metrics")
-            if self.stop_reason is not None:
-                raise ValueError("selected result must not have a stop_reason")
-        else:
-            if self.selected_fingerprint is not None:
-                raise ValueError("non-selected result must not select a fingerprint")
-            if self.stop_reason is None:
-                raise ValueError("non-selected result requires a stop_reason")
-
-        if self.status == "no_strategy":
-            if self.evaluated_fingerprint is None and (self.training_metrics or self.test_metrics):
-                raise ValueError(
-                    "no_strategy result without an evaluated fingerprint must not contain metrics"
-                )
-            if self.evaluated_fingerprint is not None and (
-                not self.training_metrics or not self.test_metrics
-            ):
-                raise ValueError("evaluated no_strategy result requires trusted metrics")
-        elif self.status == "critic_rejected":
-            if self.evaluated_fingerprint is None:
-                raise ValueError("critic_rejected result requires the reviewed fingerprint")
-            if not self.training_metrics or not self.test_metrics:
-                raise ValueError("critic_rejected result requires trusted metrics")
-        return self
-
-
-def _truncate(value: str, maximum: int) -> str:
-    if len(value) <= maximum:
-        return value
-    if maximum <= 3:
-        return value[:maximum]
-    return value[: maximum - 3] + "..."
-
-
-def _append_truncation_warning(warnings: list[object]) -> list[object]:
-    if _TRUNCATION_WARNING in warnings:
-        return warnings[:10]
-    if len(warnings) >= 10:
-        return [*warnings[:9], _TRUNCATION_WARNING]
-    return [*warnings, _TRUNCATION_WARNING]
+    stop_reason: StopReason | None

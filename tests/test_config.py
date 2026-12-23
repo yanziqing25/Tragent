@@ -1,43 +1,9 @@
-import os
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from tragent.config import ConfigurationError, load_settings
-
-ENVIRONMENT_VARIABLES = (
-    "LLM_API_KEY",
-    "LLM_MODEL",
-    "LLM_BASE_URL",
-    "LLM_REQUEST_TIMEOUT_SECONDS",
-    "EMBEDDING_API_KEY",
-    "EMBEDDING_MODEL",
-    "EMBEDDING_BASE_URL",
-    "EMBEDDING_DIMENSIONS",
-    "SEC_USER_AGENT",
-    "LANGSMITH_API_KEY",
-    "LANGSMITH_PROJECT",
-    "POSTGRES_HOST",
-    "POSTGRES_PORT",
-    "POSTGRES_USER",
-    "POSTGRES_PASSWORD",
-    "POSTGRES_DATABASE",
-    "POSTGRES_POOL_MIN_SIZE",
-    "POSTGRES_POOL_MAX_SIZE",
-    "POSTGRES_POOL_TIMEOUT_SECONDS",
-    "REDIS_HOST",
-    "REDIS_PORT",
-    "REDIS_PASSWORD",
-    "REDIS_DATABASE",
-    "JWT_SECRET",
-    "S3_ACCESS_KEY",
-    "S3_SECRET_KEY",
-    "CORS_ORIGINS",
-    "DEFAULT_TRANSACTION_COST_BPS",
-    "DEFAULT_SLIPPAGE_BPS",
-    "DEFAULT_POSITION_TRANCHES",
-)
+from tragent.config import Settings
 
 VALID_VALUES = {
     "LLM_API_KEY": "test-llm-secret",
@@ -55,27 +21,22 @@ VALID_VALUES = {
     "POSTGRES_USER": "test_user",
     "POSTGRES_PASSWORD": "test-db-secret",
     "POSTGRES_DATABASE": "test_db",
-    "REDIS_HOST": "localhost",
-    "REDIS_PORT": "6379",
+    "REDIS_URL": "redis://localhost:6379/0",
+    "KAFKA_BOOTSTRAP_SERVERS": "localhost:9092",
     "JWT_SECRET": "test-jwt-secret-with-at-least-32-characters",
+    "S3_ENDPOINT_URL": "http://localhost:8333",
     "S3_ACCESS_KEY": "test-s3-key",
     "S3_SECRET_KEY": "test-s3-secret",
+    "S3_BUCKET": "test-bucket",
+    "DEFAULT_TRANSACTION_COST_BPS": "1.5",
+    "DEFAULT_SLIPPAGE_BPS": "7.25",
 }
 
 
 @pytest.fixture(autouse=True)
-def isolated_environment() -> Iterator[None]:
-    original_values = {name: os.environ.get(name) for name in ENVIRONMENT_VARIABLES}
-    for name in ENVIRONMENT_VARIABLES:
-        os.environ.pop(name, None)
-
-    yield
-
-    for name, value in original_values.items():
-        if value is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = value
+def isolated_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in Settings.model_fields:
+        monkeypatch.delenv(name.upper(), raising=False)
 
 
 def write_env_file(tmp_path: Path, **changes: str | None) -> Path:
@@ -95,12 +56,11 @@ def write_env_file(tmp_path: Path, **changes: str | None) -> Path:
 
 
 def test_loads_valid_settings_from_supplied_env_file(tmp_path: Path) -> None:
-    settings = load_settings(write_env_file(tmp_path))
+    settings = Settings(_env_file=write_env_file(tmp_path))
 
     assert settings.llm_api_key.get_secret_value() == VALID_VALUES["LLM_API_KEY"]
     assert settings.llm_model == "test-model"
     assert str(settings.llm_base_url) == "https://api.example.test/v1"
-    assert settings.llm_request_timeout_seconds == 180.0
     assert settings.embedding_model == "test-embedding-model"
     assert settings.embedding_dimensions == 1536
     assert settings.langsmith_api_key.get_secret_value() == VALID_VALUES["LANGSMITH_API_KEY"]
@@ -110,79 +70,47 @@ def test_loads_valid_settings_from_supplied_env_file(tmp_path: Path) -> None:
     assert settings.postgres_user == "test_user"
     assert settings.postgres_password.get_secret_value() == "test-db-secret"
     assert settings.postgres_database == "test_db"
-    assert settings.postgres_pool_min_size == 1
-    assert settings.postgres_pool_max_size == 10
-    assert settings.postgres_pool_timeout_seconds == 30.0
-    assert settings.redis_host == "localhost"
-    assert settings.redis_port == 6379
-    assert settings.redis_password is None
-    assert settings.redis_database == 0
+    assert settings.postgres_pool_max_size == 32
+    assert str(settings.redis_url) == "redis://localhost:6379/0"
     assert settings.jwt_secret.get_secret_value() == VALID_VALUES["JWT_SECRET"]
-    assert settings.cors_origins == []
-    assert settings.default_transaction_cost_bps == 5.0
-    assert settings.default_slippage_bps == 5.0
-    assert settings.default_position_tranches == 5
+    assert settings.cors_origins == ()
+    assert settings.default_transaction_cost_bps == 1.5
+    assert settings.default_slippage_bps == 7.25
 
 
 def test_cors_origins_are_read_as_a_json_list(tmp_path: Path) -> None:
     origins = '["https://app.example.test","http://localhost:3000"]'
 
-    settings = load_settings(write_env_file(tmp_path, CORS_ORIGINS=origins))
+    settings = Settings(_env_file=write_env_file(tmp_path, CORS_ORIGINS=origins))
 
-    assert settings.cors_origins == ["https://app.example.test", "http://localhost:3000"]
+    assert settings.cors_origins == ("https://app.example.test", "http://localhost:3000")
 
 
-def test_process_environment_overrides_supplied_env_file(tmp_path: Path) -> None:
-    os.environ["LLM_MODEL"] = "environment-model"
+def test_process_environment_overrides_supplied_env_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LLM_MODEL", "environment-model")
 
-    settings = load_settings(write_env_file(tmp_path, LLM_MODEL="file-model"))
+    settings = Settings(_env_file=write_env_file(tmp_path, LLM_MODEL="file-model"))
 
     assert settings.llm_model == "environment-model"
 
 
-def test_model_timeout_can_be_overridden(tmp_path: Path) -> None:
-    settings = load_settings(write_env_file(tmp_path, LLM_REQUEST_TIMEOUT_SECONDS="240"))
-    assert settings.llm_request_timeout_seconds == 240.0
+def test_the_postgres_pool_can_be_enlarged(tmp_path: Path) -> None:
+    settings = Settings(_env_file=write_env_file(tmp_path, POSTGRES_POOL_MAX_SIZE="20"))
 
-
-def test_loads_backtest_defaults_overrides_from_supplied_env_file(tmp_path: Path) -> None:
-    settings = load_settings(
-        write_env_file(
-            tmp_path,
-            DEFAULT_TRANSACTION_COST_BPS="2.5",
-            DEFAULT_SLIPPAGE_BPS="7.25",
-            DEFAULT_POSITION_TRANCHES="8",
-        )
-    )
-
-    assert settings.default_transaction_cost_bps == 2.5
-    assert settings.default_slippage_bps == 7.25
-    assert settings.default_position_tranches == 8
-
-
-def test_loads_postgres_pool_overrides_from_supplied_env_file(tmp_path: Path) -> None:
-    settings = load_settings(
-        write_env_file(
-            tmp_path,
-            POSTGRES_POOL_MIN_SIZE="2",
-            POSTGRES_POOL_MAX_SIZE="20",
-            POSTGRES_POOL_TIMEOUT_SECONDS="12.5",
-        )
-    )
-
-    assert settings.postgres_pool_min_size == 2
     assert settings.postgres_pool_max_size == 20
-    assert settings.postgres_pool_timeout_seconds == 12.5
 
 
-def test_reports_a_missing_field_without_showing_other_values(tmp_path: Path) -> None:
-    env_file = write_env_file(tmp_path, LLM_API_KEY=None)
+@pytest.mark.parametrize("field", ["LLM_API_KEY", "KAFKA_BOOTSTRAP_SERVERS"])
+def test_reports_a_missing_field_without_showing_other_values(tmp_path: Path, field: str) -> None:
+    env_file = write_env_file(tmp_path, **{field: None})
 
-    with pytest.raises(ConfigurationError) as error:
-        load_settings(env_file)
+    with pytest.raises(ValidationError) as error:
+        Settings(_env_file=env_file)
 
     message = str(error.value)
-    assert "LLM_API_KEY: Field required" in message
+    assert f"{field.lower()}\n  Field required" in message
     assert all(secret not in message for secret in VALID_VALUES.values())
 
 
@@ -190,17 +118,10 @@ def test_reports_a_missing_field_without_showing_other_values(tmp_path: Path) ->
     ("field", "value"),
     [
         ("LLM_BASE_URL", "not-a-url/hidden-value"),
-        ("LLM_REQUEST_TIMEOUT_SECONDS", "-1"),
-        ("LLM_REQUEST_TIMEOUT_SECONDS", "nan"),
-        ("LLM_REQUEST_TIMEOUT_SECONDS", "inf"),
         ("POSTGRES_PORT", "70000"),
         ("POSTGRES_POOL_MAX_SIZE", "0"),
-        ("POSTGRES_POOL_TIMEOUT_SECONDS", "-1"),
         ("JWT_SECRET", "too-short"),
-        ("DEFAULT_POSITION_TRANCHES", "-1"),
         ("DEFAULT_TRANSACTION_COST_BPS", "-0.1"),
-        ("DEFAULT_TRANSACTION_COST_BPS", "nan"),
-        ("DEFAULT_SLIPPAGE_BPS", "inf"),
     ],
 )
 def test_rejects_invalid_settings_without_echoing_input(
@@ -210,12 +131,12 @@ def test_rejects_invalid_settings_without_echoing_input(
 ) -> None:
     env_file = write_env_file(tmp_path, **{field: value})
 
-    with pytest.raises(ConfigurationError) as error:
-        load_settings(env_file)
+    with pytest.raises(ValidationError) as error:
+        Settings(_env_file=env_file)
 
     message = str(error.value)
-    assert f"{field}:" in message
-    assert value not in message
+    assert f"\n{field.lower()}\n" in message
+    assert "input_value" not in message
     assert "test-llm-secret" not in message
     assert "test-langsmith-secret" not in message
     assert "test-db-secret" not in message

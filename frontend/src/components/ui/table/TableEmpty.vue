@@ -1,25 +1,18 @@
 <script setup lang="ts">
 import type { HTMLAttributes } from 'vue'
+import { EmptyState } from '@/components/ui/empty'
 import { cn } from '@/lib/utils'
 
-const props = withDefaults(
-  defineProps<{
-    class?: HTMLAttributes['class']
-    colspan?: number
-  }>(),
-  {
-    colspan: 1,
-  },
-)
+const props = defineProps<{ class?: HTMLAttributes['class']; colspan: number }>()
 </script>
 
 <template>
-  <tr class="border-b border-border">
-    <td
-      :class="cn('p-8 text-center align-middle text-sm text-muted-foreground', props.class)"
-      :colspan="colspan"
-    >
-      <slot />
+  <tr class="border-b border-hairline">
+    <td :class="cn('align-middle', props.class)" :colspan="colspan">
+      <!-- Stays in view when the table is wider than the screen and scrolls sideways. -->
+      <EmptyState class="sticky left-0 w-full max-w-[calc(100vw-2rem)] sm:max-w-[calc(100vw-3rem)]">
+        <slot />
+      </EmptyState>
     </td>
   </tr>
 </template>

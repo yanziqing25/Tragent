@@ -1,15 +1,15 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { useSessionStorage } from '@vueuse/core'
 
 import { api, unwrap } from '@/api/client'
 
 /**
- * The tab-scoped session: a short-lived bearer token kept in sessionStorage, renewed through the
- * refresh token the server keeps in an httpOnly cookie.
+ * The page's session: a short-lived bearer token held only in memory, where no other script can
+ * read it from storage, renewed through the refresh token the server keeps in an httpOnly cookie.
+ * A reload or a new tab starts without it and renews it from the cookie.
  */
 export const useAuthStore = defineStore('auth', () => {
-  const token = useSessionStorage<string | null>('tragent.access-token', null)
+  const token = ref<string | null>(null)
   const sessionExpired = ref(false)
   const isAuthenticated = computed(() => token.value !== null)
   let refreshing: Promise<boolean> | null = null
@@ -33,10 +33,15 @@ export const useAuthStore = defineStore('auth', () => {
     start(access_token)
   }
 
-  const signOut = () => {
-    token.value = null
-    sessionExpired.value = false
-    void api.POST('/api/auth/logout')
+  const signOut = async () => {
+    // A renewal replaces the cookie. Log out with the last cookie the server issued.
+    await refreshing
+    try {
+      await api.POST('/api/auth/logout')
+    } finally {
+      sessionExpired.value = false
+      token.value = null
+    }
   }
 
   /** Called by the API client when the server rejects the token and it cannot be renewed. */
@@ -45,22 +50,39 @@ export const useAuthStore = defineStore('auth', () => {
     sessionExpired.value = true
   }
 
-  /** Renew the access token once, however many requests are waiting on it. */
-  const refresh = () => {
+  /**
+   * Trade the refresh cookie for an access token once, however many callers are waiting on it.
+   * A tab opened while the browser holds a live cookie starts signed in this way.
+   */
+  const renew = () => {
     refreshing ??= unwrap(api.POST('/api/auth/refresh'))
       .then(({ access_token }) => {
         start(access_token)
         return true
       })
-      .catch(() => {
-        expire()
-        return false
-      })
+      .catch(() => false)
       .finally(() => {
         refreshing = null
       })
     return refreshing
   }
 
-  return { token, sessionExpired, isAuthenticated, signIn, register, signOut, expire, refresh }
+  /** Renew a token the API rejected; failing that, the session has ended. */
+  const refresh = async () => {
+    if (await renew()) return true
+    expire()
+    return false
+  }
+
+  return {
+    token,
+    sessionExpired,
+    isAuthenticated,
+    signIn,
+    register,
+    signOut,
+    expire,
+    renew,
+    refresh,
+  }
 })

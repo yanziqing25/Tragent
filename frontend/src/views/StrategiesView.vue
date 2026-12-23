@@ -1,148 +1,101 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { ChevronDown, CircleAlert } from '@lucide/vue'
+import { computed, ref } from 'vue'
+import { Pause } from '@lucide/vue'
 
-import type { DeploymentView } from '@/api/types'
-import DeploymentRuns from '@/components/trading/DeploymentRuns.vue'
-import { Alert, AlertDescription } from '@/components/ui/alert'
-import { Badge } from '@/components/ui/badge'
+import PageFrame from '@/components/PageFrame.vue'
+import DeploymentsSummary from '@/components/trading/DeploymentsSummary.vue'
+import DeploymentsTable from '@/components/trading/DeploymentsTable.vue'
+import { Alert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
+import { Card } from '@/components/ui/card'
+import { EmptyState } from '@/components/ui/empty'
+import { Skeleton } from '@/components/ui/skeleton'
+import { t } from '@/i18n'
 import { errorMessage } from '@/lib/errors'
-import { candidateLabel, formatMoney, formatNumber, formatUpdated } from '@/lib/formatters'
-import { useDeploymentAction, useDeployments, useTradingFeed } from '@/queries/trading'
+import { useDeployments, usePauseAll, useTradingFeed } from '@/queries/trading'
 
 const deployments = useDeployments()
-const action = useDeploymentAction()
+const pauseAll = usePauseAll()
 useTradingFeed()
-// The deployment whose Stop choice is showing.
-const stopping = ref<number | null>(null)
 
-const STATUS = {
-  active: { label: 'Active', tone: 'success' },
-  paused: { label: 'Paused', tone: 'warning' },
-  stopped: { label: 'Stopped', tone: 'neutral' },
-} as const
+const list = computed(() => deployments.data.value)
+const active = computed(
+  () => list.value?.deployments.filter((d) => d.status === 'active').length ?? 0,
+)
+const error = computed(() => deployments.error.value ?? pauseAll.error.value)
 
-const stop = (deployment: DeploymentView, closePosition: boolean) => {
-  action.mutate({ id: deployment.id, action: 'stop', closePosition })
-  stopping.value = null
+const confirming = ref(false)
+const confirmPauseAll = async () => {
+  await pauseAll.mutateAsync().catch(() => {})
+  confirming.value = false
 }
 </script>
 
 <template>
-  <main class="mx-auto flex max-w-(--container-app) flex-col gap-6 px-6 pt-10 pb-16">
-    <div class="flex animate-rise flex-col gap-1">
-      <h1 class="text-[26px] font-semibold tracking-tight">Strategies</h1>
-      <p class="text-muted-foreground">
-        Strategies deployed from research run every trading day at 09:00 ET, before the open.
-        <template v-if="deployments.data.value">
-          Next run {{ formatUpdated(deployments.data.value.next_run_at) }}.
-        </template>
-      </p>
+  <PageFrame :title="t('strategies.title')">
+    <template #actions>
+      <Button v-if="active && !confirming" variant="danger-outline" @click="confirming = true">
+        <Pause />
+        {{ t('strategies.pauseAll') }}
+      </Button>
+    </template>
+
+    <div
+      v-if="confirming && list"
+      role="alertdialog"
+      aria-labelledby="pause-all-title"
+      class="flex animate-fade flex-wrap items-center justify-between gap-x-6 gap-y-3 rounded-xl border border-destructive/30 bg-destructive-soft px-4 py-3.5 text-destructive-ink"
+    >
+      <div class="flex flex-col gap-0.5">
+        <span id="pause-all-title" class="font-semibold">{{ t('strategies.pauseAllTitle') }}</span>
+        <span class="figures text-small">
+          {{ t('strategies.pauseAllCounts', { n: active, orders: list.working_orders }) }}
+        </span>
+        <span class="text-small">{{ t('strategies.pauseAllHint') }}</span>
+      </div>
+      <div class="flex flex-wrap justify-end gap-2">
+        <Button variant="ghost" :disabled="pauseAll.isLoading.value" @click="confirming = false">
+          {{ t('common.cancel') }}
+        </Button>
+        <Button
+          variant="destructive"
+          class="h-auto max-w-full py-2 whitespace-normal"
+          :loading="pauseAll.isLoading.value"
+          @click="confirmPauseAll"
+        >
+          {{ t('strategies.pauseAllConfirm') }}
+        </Button>
+      </div>
     </div>
 
-    <Alert v-if="deployments.error.value || action.error.value" variant="destructive">
-      <CircleAlert />
-      <AlertDescription>
-        {{ errorMessage(deployments.error.value ?? action.error.value) }}
-      </AlertDescription>
-    </Alert>
+    <Alert v-if="error" variant="destructive">{{ errorMessage(error) }}</Alert>
 
-    <p
-      v-if="deployments.data.value && !deployments.data.value.deployments.length"
-      class="rounded-xl border border-dashed border-border px-5 py-8 text-center text-muted-foreground"
+    <template v-if="list">
+      <DeploymentsSummary :list="list" class="animate-rise [animation-delay:60ms]" />
+      <DeploymentsTable v-if="list.deployments.length" :deployments="list.deployments" />
+      <Card v-else pad="flush" class="animate-rise [animation-delay:80ms]">
+        <EmptyState>{{ t('strategies.empty') }}</EmptyState>
+      </Card>
+    </template>
+    <div
+      v-else-if="deployments.isPending.value"
+      aria-busy="true"
+      class="flex animate-fade flex-col gap-6"
     >
-      Nothing deployed yet. Open a research report whose strategy the Critic accepted and deploy it
-      from there.
-    </p>
-
-    <Collapsible
-      v-for="deployment in deployments.data.value?.deployments ?? []"
-      :key="deployment.id"
-      v-slot="{ open }"
-      class="animate-rise overflow-hidden rounded-xl border border-border"
-    >
-      <div class="flex flex-wrap items-center gap-x-6 gap-y-3 px-5 py-4">
-        <div class="flex min-w-56 flex-1 flex-col gap-1">
-          <div class="flex items-center gap-2">
-            <span class="font-semibold">{{ deployment.symbol }}</span>
-            <span class="text-muted-foreground">{{ candidateLabel(deployment) }}</span>
-            <Badge :variant="STATUS[deployment.status].tone" size="sm">
-              {{ STATUS[deployment.status].label }}
-            </Badge>
-          </div>
-          <RouterLink
-            :to="{ name: 'report', params: { threadId: deployment.thread_id } }"
-            class="w-fit text-[13px] text-faint hover:text-foreground"
-          >
-            From research · deployed {{ formatUpdated(deployment.created_at) }}
-          </RouterLink>
+      <Card pad="hero" raised class="flex flex-wrap items-center gap-x-10 gap-y-5">
+        <div class="flex flex-[999_1_420px] flex-col gap-2.5">
+          <Skeleton class="h-3.5 w-28" />
+          <Skeleton class="h-10 w-full max-w-70 rounded-lg sm:h-11" />
+          <Skeleton class="h-4.5 w-65" />
         </div>
-        <dl class="flex gap-6 text-[13px]">
-          <div class="flex flex-col">
-            <dt class="text-muted-foreground">Capital</dt>
-            <dd class="tabular-nums">{{ formatMoney(deployment.capital, 'USD') }}</dd>
-          </div>
-          <div class="flex flex-col">
-            <dt class="text-muted-foreground">Tranches</dt>
-            <dd class="tabular-nums">
-              {{ deployment.tranches }} / {{ deployment.position_tranches }}
-            </dd>
-          </div>
-          <div class="flex flex-col">
-            <dt class="text-muted-foreground">Shares</dt>
-            <dd class="tabular-nums">{{ formatNumber(deployment.held_shares, 0) }}</dd>
-          </div>
-          <div class="flex flex-col">
-            <dt class="text-muted-foreground">P&amp;L</dt>
-            <dd
-              class="tabular-nums"
-              :class="(deployment.pnl ?? 0) < 0 ? 'text-destructive' : 'text-success-ink'"
-            >
-              {{ formatMoney(deployment.pnl, 'USD', true) }}
-            </dd>
-          </div>
-        </dl>
-        <div class="flex items-center gap-1">
-          <template v-if="stopping === deployment.id">
-            <Button size="sm" variant="ghost" @click="stop(deployment, false)">Keep shares</Button>
-            <Button
-              size="sm"
-              variant="danger"
-              :disabled="!deployment.held_shares"
-              @click="stop(deployment, true)"
-            >
-              Sell {{ formatNumber(deployment.held_shares, 0) }} shares
-            </Button>
-          </template>
-          <template v-else-if="deployment.status !== 'stopped'">
-            <Button
-              size="sm"
-              variant="ghost"
-              :disabled="action.isLoading.value"
-              @click="
-                action.mutate({
-                  id: deployment.id,
-                  action: deployment.status === 'active' ? 'pause' : 'resume',
-                })
-              "
-            >
-              {{ deployment.status === 'active' ? 'Pause' : 'Resume' }}
-            </Button>
-            <Button size="sm" variant="danger" @click="stopping = deployment.id">Stop</Button>
-          </template>
-          <CollapsibleTrigger
-            class="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg text-muted-foreground hover:bg-muted"
-            aria-label="Daily runs"
-          >
-            <ChevronDown class="size-4 transition-transform" :class="open && 'rotate-180'" />
-          </CollapsibleTrigger>
+        <div class="flex flex-[1_1_300px] flex-col gap-3.5 lg:border-l lg:border-hairline lg:pl-7">
+          <Skeleton class="h-3.5 w-16" />
+          <Skeleton class="h-4 w-32" />
+          <Skeleton class="h-3.5 w-24" />
+          <Skeleton class="h-4" />
         </div>
-      </div>
-      <CollapsibleContent class="overflow-x-auto border-t border-hairline">
-        <DeploymentRuns :deployment-id="deployment.id" />
-      </CollapsibleContent>
-    </Collapsible>
-  </main>
+      </Card>
+      <DeploymentsTable />
+    </div>
+  </PageFrame>
 </template>

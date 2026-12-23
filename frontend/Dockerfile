@@ -1,5 +1,5 @@
 # Build the Vue app, then serve it from Nginx, which also fronts the API and the object store.
-FROM node:lts-slim AS build
+FROM node:slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
@@ -9,5 +9,7 @@ ARG VITE_API_BASE_URL=""
 RUN npm run build
 
 FROM nginx:alpine
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+# The image writes the template's upstreams into its config when it starts.
+COPY nginx.conf.template /etc/nginx/templates/default.conf.template
+ENV API_UPSTREAM=api:8000 STORE_UPSTREAM=seaweedfs:8333
 COPY --from=build /app/dist /usr/share/nginx/html

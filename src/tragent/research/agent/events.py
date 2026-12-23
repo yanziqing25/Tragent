@@ -1,133 +1,138 @@
-"""Safe business events streamed from the durable Agent workflow."""
+"""Progress events streamed from the durable Agent workflow, for the task page."""
 
-from typing import Literal
+from datetime import datetime
+from typing import Literal, get_args
 
-from langgraph.types import StreamWriter
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
-from tragent.research.agent.critic import MAX_CRITIC_AGENT_STEPS, MAX_CRITIC_TOOL_CALLS
-from tragent.research.agent.models import AgentBudget, BudgetUsage, CriticVerdict
-from tragent.research.agent.workspace import ActiveAgent, ResearchWorkspace
+from tragent.quant.models import StrategyName
+from tragent.quant.rules import Expression
+from tragent.research.agent.models import Metrics
+from tragent.research.agent.workspace import AgentName, ResearchWorkspace, ToolCallRecord
 
-
-class CriticBudgetUsage(BaseModel):
-    """Bounded counters for the current Critic review round."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    # Critic model decisions consumed in the active review round.
-    agent_steps: int = Field(ge=0)
-    # Critic evidence/submission Tool calls consumed in the active review round.
-    tool_calls: int = Field(ge=0)
+type StudyStep = Literal["market_data", "round_1", "round_2", "round_3", "context", "draft"]
+_STEPS: tuple[StudyStep, ...] = get_args(StudyStep.__value__)
 
 
-class AgentStatusSnapshot(BaseModel):
-    """Small safe runtime snapshot attached to Research/Critic events."""
+class TaskProgress(BaseModel):
+    """Where a confirmed study stands, in the steps the task page shows."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    # Agent currently expected to make the next decision.
-    active_agent: Literal["research", "critic"] | None
-    # Cumulative Research Agent budget counters.
-    budget_used: BudgetUsage
-    # Remaining Research Agent allowances.
-    budget_remaining: BudgetUsage
-    # One-based Critic round count; zero before a draft is submitted.
-    critic_round: int = Field(ge=0, le=2)
-    # Latest submitted Critic verdict, when one exists.
-    critic_verdict: Literal["accept", "revise", "reject"] | None
-    # Counters consumed in the active/latest Critic round.
-    critic_budget_used: CriticBudgetUsage
-    # Remaining allowances in the active/latest Critic round.
-    critic_budget_remaining: CriticBudgetUsage
+    active_agent: AgentName | None
+    critic_round: int
+    # The round whose training bars the study reads; a round is complete once its test is.
+    round: int
+    # Each tested round's return on its test window.
+    round_returns: tuple[float, ...]
+    completed_steps: tuple[StudyStep, ...]
+    # Strategies evaluated on the training data so far.
+    tested: int
+    # Proposals the Critic sent back for more research, and its latest request while research
+    # goes on before the lock.
+    sent_back: int
+    lock_request: str | None
+
+
+class Activity(BaseModel):
+    """One completed Tool call, which the task page words from its Tool and fields."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    at: datetime
+    agent: AgentName
+    tool_name: str
+    # The strategy the call concerns, and its rule's name when it has one.
+    strategy_name: StrategyName | None
+    rule_name: str | None
+    # The expression a study looked at.
+    expression: Expression | None
+    # The model's own words: a strategy's hypothesis, a proposal's rationale, or the Critic's
+    # request or summary.
+    text: str | None
+    identifiers: dict[str, str]
+    metrics: Metrics
 
 
 class AgentEvent(BaseModel):
-    """One bounded user-facing account of meaningful Agent progress."""
+    """One step of Agent work: the page names it from its source and Tool."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    # Project-defined workflow component that emitted this event.
     source: Literal["goal_parser", "workflow", "research_agent", "critic_agent"]
-    # Project-defined semantic category; this is not an SSE protocol field.
-    kind: Literal["status", "decision", "tool", "observation"]
-    # Bounded user-facing progress sentence displayed by Vue.
-    message: str = Field(min_length=1, max_length=200)
-    # Tool involved in a tool/observation event, when applicable.
-    tool_name: str | None = Field(default=None, min_length=1, max_length=64)
-    # Optional counters allowing Vue to refresh progress without fetching full state.
-    agent_status: AgentStatusSnapshot | None = None
+    tool_name: str | None = None
+    progress: TaskProgress | None = None
+    # The call that just finished, for the page to add to its list.
+    activity: Activity | None = None
 
 
-def build_agent_status_snapshot(
-    *,
-    active_agent: ActiveAgent,
-    budget: AgentBudget,
-    agent_steps: int,
-    tool_calls: int,
-    training_backtests: int,
-    critic_round: int,
-    critic_agent_steps: int = 0,
-    critic_tool_calls: int = 0,
-    critic_verdict: CriticVerdict | None = None,
-) -> AgentStatusSnapshot:
-    """Project live or durable Agent counters into one public status contract."""
+def activity_item(
+    workspace: ResearchWorkspace, record: ToolCallRecord, agent: AgentName
+) -> Activity | None:
+    """The page's entry for a call that succeeded; a rejected or failed call is left out."""
 
-    has_critic_round = critic_round > 0
-    return AgentStatusSnapshot(
-        active_agent=active_agent,
-        budget_used=BudgetUsage(
-            agent_steps=agent_steps,
-            tool_calls=tool_calls,
-            training_backtests=training_backtests,
-        ),
-        budget_remaining=BudgetUsage(
-            agent_steps=budget.max_agent_steps - agent_steps,
-            tool_calls=budget.max_tool_calls - tool_calls,
-            training_backtests=budget.max_training_backtests - training_backtests,
-        ),
-        critic_round=critic_round,
-        critic_verdict=critic_verdict,
-        critic_budget_used=CriticBudgetUsage(
-            agent_steps=critic_agent_steps,
-            tool_calls=critic_tool_calls,
-        ),
-        critic_budget_remaining=CriticBudgetUsage(
-            agent_steps=(MAX_CRITIC_AGENT_STEPS - critic_agent_steps if has_critic_round else 0),
-            tool_calls=(MAX_CRITIC_TOOL_CALLS - critic_tool_calls if has_critic_round else 0),
-        ),
+    observation = record.observation
+    if observation.status != "success":
+        return None
+    arguments = record.arguments
+    candidate = workspace.candidate(observation.identifiers.get("fingerprint"))
+    if record.tool_name == "run_training_backtest":
+        text = arguments.get("hypothesis")
+    elif record.tool_name == "propose_candidate":
+        text = arguments["rationale"]
+    elif record.tool_name in ("submit_lock_review", "submit_critic_review"):
+        text = arguments.get("required_revision") or arguments["summary"]
+    else:
+        text = None
+    return Activity(
+        at=record.at,
+        agent=agent,
+        tool_name=record.tool_name,
+        strategy_name=candidate.strategy_name if candidate else None,
+        rule_name=candidate.parameters.get("name") if candidate else None,
+        expression=arguments.get("expression"),
+        text=text,
+        identifiers=observation.identifiers,
+        metrics=observation.metrics,
     )
 
 
-def workspace_status(workspace: ResearchWorkspace) -> AgentStatusSnapshot:
-    """Project one live workspace's budgets into the public status contract."""
+def activity(workspace: ResearchWorkspace) -> tuple[Activity, ...]:
+    """Every call that succeeded, Research and Critic, in the order they finished."""
 
-    latest_round = workspace.critic_rounds[-1] if workspace.critic_rounds else None
-    latest_review = latest_round.review if latest_round else None
-    return build_agent_status_snapshot(
+    records = [(record, "research") for record in workspace.journal] + [
+        (record, "critic")
+        for review in (*workspace.lock_rounds, *workspace.critic_rounds)
+        for record in review.journal
+    ]
+    items = (activity_item(workspace, record, agent) for record, agent in records)
+    return tuple(sorted((item for item in items if item), key=lambda item: item.at))
+
+
+def task_progress(workspace: ResearchWorkspace) -> TaskProgress:
+    researching = workspace.phase == "researching" and workspace.active_agent == "research"
+    # The Critic's requests in the current round.
+    sent_back = [
+        item.review
+        for item in workspace.lock_rounds
+        if item.round == workspace.round and item.review and item.review.verdict == "revise"
+    ]
+    tested = len(workspace.round_locks)
+    done = {
+        "market_data": bool(workspace.test_windows),
+        "round_1": tested >= 1,
+        "round_2": tested >= 2,
+        "round_3": tested >= 3,
+        "context": bool(workspace.context_searches),
+        "draft": bool(workspace.critic_rounds),
+    }
+    return TaskProgress(
         active_agent=workspace.active_agent,
-        budget=workspace.budget,
-        agent_steps=workspace.agent_steps,
-        tool_calls=workspace.tool_calls,
-        training_backtests=workspace.training_backtests,
         critic_round=len(workspace.critic_rounds),
-        critic_verdict=latest_review.verdict if latest_review else None,
-        critic_agent_steps=latest_round.agent_steps if latest_round else 0,
-        critic_tool_calls=latest_round.tool_calls if latest_round else 0,
+        round=workspace.round,
+        round_returns=tuple(lock.test.metrics.total_return for lock in workspace.round_locks),
+        completed_steps=tuple(step for step in _STEPS if done[step]),
+        tested=len(workspace.candidates),
+        sent_back=len(sent_back),
+        lock_request=sent_back[-1].required_revision if sent_back and researching else None,
     )
-
-
-def emit_agent_event(writer: StreamWriter, event: AgentEvent) -> None:
-    """Write one event to the run's LangGraph custom stream."""
-
-    writer(event.model_dump(mode="json"))
-
-
-__all__ = [
-    "AgentEvent",
-    "AgentStatusSnapshot",
-    "CriticBudgetUsage",
-    "build_agent_status_snapshot",
-    "emit_agent_event",
-    "workspace_status",
-]

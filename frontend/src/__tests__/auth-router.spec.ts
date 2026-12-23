@@ -1,14 +1,16 @@
+import { createApp } from 'vue'
+import { PiniaColada } from '@pinia/colada'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { nextTick } from 'vue'
 
+import { useStatus } from '@/queries/status'
 import { authGuard } from '@/router'
 import { pinia } from '@/stores'
 import { useAuthStore } from '@/stores/auth'
 
 describe('session authentication and route guard', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     sessionStorage.clear()
-    useAuthStore(pinia).signOut()
+    localStorage.clear()
     vi.stubGlobal(
       'fetch',
       vi.fn(
@@ -18,22 +20,49 @@ describe('session authentication and route guard', () => {
           }),
       ),
     )
+    // Signing out tells the server, so it runs once fetch is stubbed.
+    await useAuthStore(pinia).signOut()
   })
   afterEach(() => vi.unstubAllGlobals())
 
-  it('keeps the token in sessionStorage and protects signed-in routes', async () => {
+  it('keeps the token in memory only and protects signed-in routes', async () => {
     const auth = useAuthStore(pinia)
-    expect(authGuard({ name: 'research', meta: { requiresAuth: true } })).toEqual({ name: 'login' })
-
     await auth.signIn('researcher', 'correct-password')
 
-    expect(sessionStorage.getItem('tragent.access-token')).toBe('session-token')
-    expect(authGuard({ name: 'research', meta: { requiresAuth: true } })).toBe(true)
-    expect(authGuard({ name: 'login', meta: {} })).toEqual({ name: 'account' })
+    expect(auth.token).toBe('session-token')
+    expect([...Object.values(sessionStorage), ...Object.values(localStorage)]).not.toContain(
+      'session-token',
+    )
+    expect(await authGuard({ name: 'research' })).toBe(true)
+    expect(await authGuard({ name: 'login' })).toEqual({ name: 'account' })
 
-    auth.signOut()
-    await nextTick()
-    expect(sessionStorage.getItem('tragent.access-token')).toBeNull()
-    expect(authGuard({ name: 'task', meta: { requiresAuth: true } })).toEqual({ name: 'login' })
+    await auth.signOut()
+    expect(auth.token).toBeNull()
+  })
+
+  it('starts a new tab signed in from a live refresh cookie, else at the login page', async () => {
+    const auth = useAuthStore(pinia)
+    expect(await authGuard({ name: 'task' })).toBe(true)
+    expect(auth.token).toBe('session-token')
+
+    await auth.signOut()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ detail: { code: 'session_ended' } }, { status: 401 })),
+    )
+    expect(await authGuard({ name: 'task' })).toEqual({ name: 'login' })
+    expect(auth.sessionExpired).toBe(false)
+  })
+
+  it('asks for the header status as soon as a reloaded page has its session back', async () => {
+    const asked = () =>
+      vi.mocked(fetch).mock.calls.map(([request]) => new URL((request as Request).url).pathname)
+    const app = createApp({ setup: () => (useStatus(), () => null) })
+    app.use(pinia).use(PiniaColada).mount(document.createElement('div'))
+    expect(asked()).not.toContain('/api/status')
+
+    await useAuthStore(pinia).renew()
+    await vi.waitFor(() => expect(asked()).toContain('/api/status'))
+    app.unmount()
   })
 })

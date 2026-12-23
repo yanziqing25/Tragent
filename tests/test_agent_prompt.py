@@ -1,301 +1,219 @@
-"""Tests for the Research Agent's deliberately compact model context."""
+"""What each Agent reads: its rules, the study's state, and the message that opens its turn."""
 
 from __future__ import annotations
 
 import json
-from datetime import datetime
-from pathlib import Path
+from datetime import UTC, datetime
 
-import pytest
-from langchain_core.messages import HumanMessage
+from conftest import make_goal, moving_average_parameters, rsi_parameters
 
-from tragent.quant import BacktestCosts, PerformanceMetrics
+from tragent.quant import rules
+from tragent.quant.models import DrawdownAnalysis, PerformanceMetrics
 from tragent.research.agent.models import (
     AgentBudget,
     CriticReview,
     MarketContextEvidence,
     ResearchDraft,
-    ResearchGoal,
     ToolObservation,
 )
 from tragent.research.agent.prompt import (
-    SYSTEM_PROMPT,
     research_input_messages,
+    research_rules,
     research_system_prompt,
+    study_method,
 )
 from tragent.research.agent.workspace import (
     CandidateRecord,
     CriticRound,
-    DrawdownRecord,
     ResearchWorkspace,
+    RoundLock,
     SegmentRecord,
     ToolCallRecord,
 )
 
-LOCKED_FINGERPRINT = "a" * 64
-OTHER_FINGERPRINT = "b" * 64
-MOVING_AVERAGE = {"short_window": 20, "long_window": 100}
-RSI = {"rsi_window": 14, "entry_threshold": 30, "exit_threshold": 70}
+LOCKED, OTHER = "a" * 64, "b" * 64
 
 
-def goal() -> ResearchGoal:
-    return ResearchGoal(
-        objective="Compare long-only strategies without calculating metrics in the model.",
-        symbol="AAPL",
-        start_date="2020-01-01",
-        end_date="2024-12-31",
-        allowed_strategies=("moving_average", "rsi", "macd"),
-        max_drawdown_limit=0.20,
-        costs=BacktestCosts(5.0, 5.0),
-    )
-
-
-def segment(total_return: float, max_drawdown: float, exposure: float) -> SegmentRecord:
+def segment(total_return: float) -> SegmentRecord:
     return SegmentRecord(
         metrics=PerformanceMetrics(
             total_return=total_return,
             annualized_return=total_return / 2,
             annualized_volatility=0.15,
             sharpe_ratio=0.5,
-            max_drawdown=max_drawdown,
+            max_drawdown=-0.1,
             trade_count=4,
             turnover=7.0,
             asset_buy_and_hold_return=0.09,
             benchmark_return=0.07,
         ),
-        drawdown=DrawdownRecord(
-            max_drawdown=max_drawdown,
+        drawdown=DrawdownAnalysis(
+            max_drawdown=-0.1,
             peak_date=datetime(2021, 1, 4),
             trough_date=datetime(2021, 3, 1),
             recovery_date=None,
             underwater_bars=40,
         ),
-        mean_exposure=exposure,
-        warnings=(),
+        mean_exposure=0.2,
     )
 
 
-def candidate(
-    fingerprint: str,
-    parameters: dict[str, int],
-    *,
-    total_return: float,
-    max_drawdown: float = -0.10,
-    test_return: float | None = None,
-) -> CandidateRecord:
+def candidate(fingerprint: str, parameters: dict, total_return: float) -> CandidateRecord:
     return CandidateRecord(
         fingerprint=fingerprint,
-        strategy_name="moving_average" if "short_window" in parameters else "rsi",
+        strategy_name="rule",
         parameters=parameters,
-        training=segment(total_return, max_drawdown, 0.2),
-        test=None if test_return is None else segment(test_return, -0.12, 0.15),
+        hypothesis="An idea.",
+        round=1,
+        training=segment(total_return),
+        training_halves={"strategy_first_half_return": 0.05},
     )
 
 
-def workspace(**changes: object) -> ResearchWorkspace:
-    return ResearchWorkspace(goal=goal(), budget=AgentBudget(), **changes)
+def workspace(**work: object) -> ResearchWorkspace:
+    return ResearchWorkspace(goal=make_goal(), budget=AgentBudget(), **work)
 
 
-def event(step: int, *, success: bool = True, tool_name: str | None = None) -> ToolCallRecord:
-    selected_tool = tool_name or ("run_backtest" if success else "get_market_data")
+def locked_workspace(**work: object) -> ResearchWorkspace:
+    return workspace(
+        candidates=[
+            candidate(LOCKED, moving_average_parameters(20, 100), 0.12),
+            candidate(OTHER, rsi_parameters(14, 30, 70), 0.20),
+        ],
+        round_locks=[
+            RoundLock(round=1, fingerprint=OTHER, test=segment(0.03)),
+            RoundLock(round=2, fingerprint=LOCKED, test=segment(0.04)),
+            RoundLock(round=3, fingerprint=LOCKED, test=segment(0.06)),
+        ],
+        walk_forward=segment(0.14),
+        **work,
+    )
+
+
+def record(tool_name: str, summary: str, **fields: object) -> ToolCallRecord:
+    arguments = fields.pop("arguments", {})
     return ToolCallRecord(
-        step=step,
-        tool_name=selected_tool,
-        arguments={"stage": "training", "sequence": step},
-        observation=ToolObservation(
-            tool_name=selected_tool,
-            status="success" if success else "rejected",
-            summary=f"observation-{step}",
-            identifiers={"segment": "training"} if success else {},
-            metrics={"total_return": step / 100} if success else {},
-        ),
-    )
-
-
-def json_content(message: HumanMessage) -> dict[str, object]:
-    assert isinstance(message.content, str)
-    parsed = json.loads(message.content)
-    assert isinstance(parsed, dict)
-    return parsed
-
-
-def system_state(research: ResearchWorkspace) -> dict[str, object]:
-    rules, state = research_system_prompt(research).rsplit("\n\n", 1)
-    assert rules == SYSTEM_PROMPT
-    return json.loads(state)["authoritative_current_state"]
-
-
-@pytest.mark.parametrize(
-    ("actions", "expected"),
-    [
-        (["inspect_retrieved_context", "submit_critic_review"], True),
-        (["submit_critic_review"], False),
-        (["submit_critic_review", "inspect_retrieved_context"], False),
-    ],
-)
-def test_critic_evaluation_requires_evidence_before_verdict(
-    monkeypatch: pytest.MonkeyPatch, actions: list[str], expected: bool
-) -> None:
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
-    from run_agent_evals import _policy_evaluator
-
-    scores = _policy_evaluator(
-        {},
-        {"actions": [{"tool_name": name} for name in actions], "verdict": "reject"},
-        {"allowed_verdicts": ["reject"]},
-    )
-
-    assert next(score["score"] for score in scores if score["key"] == "evidence_review") is expected
-
-
-def test_a_research_run_opens_with_the_confirmed_goal() -> None:
-    messages = research_input_messages(workspace())
-
-    assert len(messages) == 1
-    assert isinstance(messages[0], HumanMessage)
-    context = json_content(messages[0])
-    assert set(context) == {"confirmed_research_goal"}
-    goal_payload = context["confirmed_research_goal"]
-    assert goal_payload["message_type"] == "confirmed_research_goal"
-    assert goal_payload["symbol"] == "AAPL"
-    assert goal_payload["benchmark_symbol"] == "SPY"
-    assert goal_payload["costs"] == {
-        "transaction_cost_bps": 5.0,
-        "slippage_bps": 5.0,
-    }
-    assert system_state(workspace())["message_type"] == "authoritative_current_state"
-
-
-def test_system_state_leaves_observations_to_the_conversation() -> None:
-    journal = [event(1, tool_name="get_market_data"), *[event(i) for i in range(2, 8)]]
-
-    prompt = research_system_prompt(workspace(journal=journal))
-
-    assert "observation-" not in prompt
-    assert {"recent_actions", "completed_context"}.isdisjoint(system_state(workspace()))
-
-
-def test_revision_run_opens_with_the_review_draft_and_every_source_result() -> None:
-    sources = ("sec", "yahoo_finance", "stocktwits", "reddit")
-    evidence = []
-    for index, source in enumerate(sources):
-        if source != "reddit":
-            evidence.append(
-                MarketContextEvidence(
-                    id=f"evidence-{index}",
-                    source_type=(
-                        "official"
-                        if source == "sec"
-                        else "news"
-                        if source == "yahoo_finance"
-                        else "community"
-                    ),
-                    source=source,
-                    title=f"{source} title",
-                    excerpt=f"{source} excerpt",
-                    published_at="2024-01-15",
-                    url=f"https://example.com/{source}",
-                )
-            )
-    search = ToolCallRecord(
+        at=datetime(2026, 1, 2, tzinfo=UTC),
         step=1,
-        tool_name="search_market_context",
-        arguments={"queries": dict.fromkeys(sources, "Apple"), "revision_reason": None},
-        observation=ToolObservation(
-            tool_name="search_market_context",
-            status="success",
-            summary="Searched all configured sources.",
-            metrics={source: 0 if source == "reddit" else 1 for source in sources},
-            warnings=("reddit returned no evidence.",),
-            evidence=tuple(evidence),
-        ),
+        tool_name=tool_name,
+        arguments=arguments,
+        observation=ToolObservation.success(summary, **fields),
     )
 
+
+def opening(research: ResearchWorkspace) -> dict[str, object]:
+    (message,) = research_input_messages(research)
+    return json.loads(message.text)
+
+
+def state(research: ResearchWorkspace) -> dict[str, object]:
+    """The state the system prompt ends with, after the rules of the current phase."""
+
+    text, payload = research_system_prompt(research).rsplit("\n\n", 1)
+    assert text == research_rules(research.goal, training=research.phase == "researching")
+    return json.loads(payload)["current_state"]
+
+
+def test_a_research_turn_opens_with_the_confirmed_goal() -> None:
+    assert opening(workspace()) == {
+        "confirmed_research_goal": workspace().goal.model_dump(mode="json")
+    }
+
+
+def test_the_state_shows_the_training_evidence_and_budget_and_no_test() -> None:
+    researching = workspace(
+        candidates=[candidate(LOCKED, moving_average_parameters(20, 100), 0.12)],
+        agent_steps=4,
+        tool_calls=3,
+        journal=[record("study_expression", "A result the conversation already holds.")],
+    )
+
+    shown = state(researching)
+
+    assert shown["phase"] == "researching"
+    (tested,) = shown["tested_candidates"]
+    assert tested["hypothesis"] == "An idea."
+    assert tested["training_metrics"]["total_return"] == 0.12
+    assert tested["training_mean_exposure"] == 0.2
+    assert tested["training_halves"] == {"strategy_first_half_return": 0.05}
+    assert shown["locked_candidate"] is None
+    assert "test_metrics" not in json.dumps(shown)
+    assert "already holds" not in json.dumps(shown)
+    assert shown["budget"]["tool_calls"] == {"used": 3, "remaining": 72}
+    assert shown["budget"]["training_backtests"]["used"] == 1
+
+
+def test_a_locked_study_shows_each_rounds_test_and_the_walk_forward() -> None:
+    shown = state(locked_workspace())
+
+    assert (shown["phase"], shown["round"]) == ("locked", 3)
+    assert [lock["test_metrics"]["total_return"] for lock in shown["round_locks"]] == [
+        0.03,
+        0.04,
+        0.06,
+    ]
+    assert shown["locked_candidate"]["fingerprint"] == LOCKED
+    assert shown["locked_candidate"]["walk_forward_metrics"]["total_return"] == 0.14
+    assert shown["locked_candidate"]["walk_forward_mean_exposure"] == 0.2
+
+
+def test_a_revision_opens_with_the_review_its_draft_and_what_each_search_found() -> None:
+    evidence = MarketContextEvidence(
+        id="c" * 24,
+        source_type="official",
+        source="sec",
+        title="10-Q",
+        excerpt="A bounded excerpt.",
+        published_at="2024-01-15",
+        url="https://example.com/sec",
+    )
+    summary = "Found by source: sec 1, ibkr_news failed."
+    queries = {"official": "Risks", "news": "Outlook", "community": "Mood"}
+    search = record("search_market_context", summary, arguments=queries, evidence=(evidence,))
     draft = ResearchDraft(
         outcome="selected",
-        selected_fingerprint=LOCKED_FINGERPRINT,
+        selected_fingerprint=LOCKED,
         conclusion="Select the frozen candidate.",
+        limitations=("Daily bars only.",),
         market_context_summary="All sources were assessed.",
-        cited_evidence_ids=("evidence-0",),
+        cited_evidence_ids=(evidence.id,),
     )
     review = CriticReview(
         verdict="revise",
         summary="The context summary omits a failed source.",
-        required_revision="Disclose the reddit gap.",
-    )
-    revising = workspace(
-        phase="locked",
-        journal=[search],
-        critic_rounds=[CriticRound(draft=draft, review=review)],
+        issues=("The news search failed.",),
+        required_revision="Disclose the news gap.",
     )
 
-    opening = json_content(research_input_messages(revising)[0])
-
-    assert opening["critic_revision"]["required_revision"] == "Disclose the reddit gap."
-    assert opening["submitted_draft"]["cited_evidence_ids"] == ["evidence-0"]
-    (context,) = opening["retrieved_context"]
-    assert context["queries"] == dict.fromkeys(sources, "Apple")
-    assert context["source_counts"] == {
-        source: 0 if source == "reddit" else 1 for source in sources
-    }
-    assert len(context["evidence"]) == 3
-    assert context["warnings"] == ["reddit returned no evidence."]
-
-
-def test_researching_context_has_training_metrics_and_budget_only() -> None:
-    researching = workspace(
-        candidates=[candidate(LOCKED_FINGERPRINT, MOVING_AVERAGE, total_return=0.12)],
-        agent_steps=4,
-        tool_calls=3,
-        fatal_reason="Market data was invalid or insufficient.",
+    shown = opening(
+        locked_workspace(journal=[search], critic_rounds=[CriticRound(draft=draft, review=review)])
     )
 
-    state = system_state(researching)
-
-    assert state["phase"] == "researching"
-    assert state["tested_candidates"][0]["training_metrics"]["total_return"] == 0.12
-    assert state["tested_candidates"][0]["training_mean_exposure"] == 0.2
-    assert state["locked_candidate"] is None
-    assert "test_metrics" not in json.dumps(state)
-    assert state["unresolved_issues"] == ["Market data was invalid or insufficient."]
-    assert state["budget"]["tool_calls"] == {"used": 3, "remaining": 27}
-    assert state["budget"]["training_backtests"]["used"] == 1
+    assert shown["critic_revision"] == review.model_dump(mode="json")
+    assert shown["submitted_draft"] == draft.model_dump(mode="json")
+    assert shown["retrieved_context"] == [
+        {"queries": queries, "summary": summary, "evidence": [evidence.model_dump(mode="json")]}
+    ]
 
 
-def test_locked_context_pins_only_the_selected_test_metrics() -> None:
-    locked = workspace(
-        phase="locked",
-        candidates=[
-            candidate(LOCKED_FINGERPRINT, MOVING_AVERAGE, total_return=0.12, test_return=0.06),
-            candidate(
-                OTHER_FINGERPRINT, RSI, total_return=0.20, max_drawdown=-0.25, test_return=9876.5
-            ),
-        ],
-        locked_fingerprint=LOCKED_FINGERPRINT,
-        journal=[event(index) for index in range(1, 7)],
+def test_each_role_reads_only_the_method_its_study_uses() -> None:
+    daily = make_goal()
+    minute = make_goal(
+        bar_interval="1m",
+        start_date=None,
+        training_sessions=2,
+        test_sessions=1,
+        benchmark_symbol=None,
+        allowed_strategies=("rule", "intraday_rsi"),
     )
 
-    state = system_state(locked)
-    pinned = state["locked_candidate"]
-    serialized = json.dumps(state)
-
-    assert state["final_batch_completed"] is True
-    assert pinned["fingerprint"] == LOCKED_FINGERPRINT
-    assert pinned["training_metrics"]["total_return"] == 0.12
-    assert pinned["test_metrics"]["total_return"] == 0.06
-    assert pinned["test_mean_exposure"] == 0.15
-    assert "9876.5" not in serialized
-    assert serialized.count('"test_metrics"') == 1
-
-
-def test_tested_candidates_are_capped_at_eight() -> None:
-    many = workspace(
-        candidates=[
-            candidate(f"{index:064x}", MOVING_AVERAGE, total_return=index / 100)
-            for index in range(9)
-        ]
-    )
-
-    state = system_state(many)
-
-    assert len(state["tested_candidates"]) == 8
+    # Only the Agent that writes rules, and only while it does, reads their language.
+    assert all(operator in study_method(daily, writes_rules=True) for operator in rules.OPERATORS)
+    for reading in (study_method(daily), research_rules(daily, training=False)):
+        assert rules.operator_reference() not in reading
+    assert "intraday_rsi" in study_method(minute)
+    assert "intraday_rsi" not in study_method(daily)
+    # Both Agents judge fills by the interval's own execution model.
+    assert study_method(minute) != study_method(daily)
+    avoiding = make_goal(avoid_earnings=True)
+    assert "earnings" in study_method(avoiding) and "earnings" not in study_method(daily)

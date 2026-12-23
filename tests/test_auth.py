@@ -1,5 +1,6 @@
 """Plaintext user accounts, JWT access tokens, and single-use refresh tokens."""
 
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Annotated
@@ -10,39 +11,12 @@ import pytest
 from fastapi import Depends
 from fastapi.testclient import TestClient
 from psycopg.errors import UniqueViolation
-from pydantic import SecretStr
 
 import tragent.api.app as app_module
 import tragent.api.auth as auth_module
 from tragent import redis_client
 from tragent.api.auth import get_current_user
 from tragent.config import Settings
-
-
-@pytest.fixture
-def settings() -> Settings:
-    return Settings(
-        llm_api_key=SecretStr("test-llm-key"),
-        llm_model="test-model",
-        llm_base_url="https://llm.example/v1",
-        embedding_api_key=SecretStr("test-embedding-key"),
-        embedding_model="test-embedding-model",
-        embedding_base_url="https://embeddings.example/v1",
-        embedding_dimensions=1536,
-        sec_user_agent="Test User test@example.test",
-        langsmith_api_key=SecretStr("test-langsmith-key"),
-        langsmith_project="test-project",
-        postgres_host="localhost",
-        postgres_port=5432,
-        postgres_user="test",
-        postgres_password=SecretStr("test"),
-        postgres_database="test",
-        redis_host="localhost",
-        redis_port=6379,
-        jwt_secret=SecretStr("test-jwt-secret-with-at-least-32-characters"),
-        s3_access_key="test-s3-key",
-        s3_secret_key=SecretStr("test-s3-secret"),
-    )
 
 
 @pytest.fixture
@@ -58,8 +32,8 @@ def redis(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> fakeredis.Fake
         "connect_async",
         lambda _settings: fakeredis.FakeAsyncRedis(server=server, decode_responses=True),
     )
-    pool = SimpleNamespace(open=lambda **_kwargs: None, close=lambda: None)
-    monkeypatch.setattr(app_module, "build_connection_pool", lambda _settings: pool)
+    pool = SimpleNamespace(wait=lambda: None)
+    monkeypatch.setattr(app_module, "build_connection_pool", lambda _settings: nullcontext(pool))
     monkeypatch.setattr(app_module, "setup_persistence", lambda *_args: None)
     return fakeredis.FakeRedis(server=server, decode_responses=True)
 
@@ -162,6 +136,7 @@ def test_refresh_tokens_rotate_once_and_logout_revokes_them(
     redis: fakeredis.FakeRedis,
 ) -> None:
     monkeypatch.setattr(auth_module, "authenticate_user", lambda *_args: 42)
+    monkeypatch.setattr(auth_module, "user_exists", lambda *_args: True)
 
     def refresh(client: TestClient, token: str):
         return client.post("/api/auth/refresh", headers={"Cookie": f"tragent_refresh={token}"})
@@ -180,4 +155,23 @@ def test_refresh_tokens_rotate_once_and_logout_revokes_them(
     assert second != first
     assert replayed.status_code == 401
     assert after_logout.status_code == 401
+    assert redis.keys("tragent:refresh:*") == []
+
+
+def test_a_deleted_user_cannot_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Settings,
+    redis: fakeredis.FakeRedis,
+) -> None:
+    monkeypatch.setattr(auth_module, "authenticate_user", lambda *_args: 42)
+    monkeypatch.setattr(auth_module, "user_exists", lambda _pool, user_id: user_id != 42)
+
+    with TestClient(app_module.create_app(settings)) as client:
+        token = _refresh_cookie(
+            client.post("/api/auth/login", json={"username": "u", "password": "p"})
+        )
+        refused = client.post("/api/auth/refresh", headers={"Cookie": f"tragent_refresh={token}"})
+
+    assert refused.status_code == 401
+    assert refused.json()["detail"] == {"code": "session_ended", "params": {}}
     assert redis.keys("tragent:refresh:*") == []

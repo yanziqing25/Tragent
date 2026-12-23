@@ -1,33 +1,27 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import StatusDot from '@/components/StatusDot.vue'
+import type { Tone } from '@/lib/status'
 
-import type { ResearchTaskView } from '@/api/types'
-import { Badge } from '@/components/ui/badge'
-import { taskStatus } from '@/lib/status'
+/** A state as a dot and its words in the state's ink; a live state's dot sends out a ring. */
+withDefaults(defineProps<{ tone: Tone; pulse?: boolean; size?: 'sm' | 'md' }>(), {
+  size: 'sm',
+})
 
-const props = defineProps<{
-  task: Pick<ResearchTaskView, 'status' | 'can_resume'> &
-    Partial<Pick<ResearchTaskView, 'run_state'>>
-  size?: 'default' | 'sm'
-}>()
-
-const state = computed(() => taskStatus(props.task))
-const DOT = {
-  neutral: 'bg-faint',
-  success: 'bg-success',
-  info: 'bg-brand',
-  warning: 'bg-warning',
-  danger: 'bg-destructive',
-} as const
+const INK: Record<Tone, string> = {
+  neutral: 'text-muted-foreground',
+  success: 'text-success-ink',
+  info: 'text-info-ink',
+  warning: 'text-warning-ink',
+  danger: 'text-destructive-ink',
+}
 </script>
 
 <template>
-  <Badge :variant="state.tone" :size="size">
-    <span
-      aria-hidden="true"
-      class="size-1.5 rounded-full"
-      :class="[DOT[state.tone], state.pulse && 'animate-breathe']"
-    />
-    {{ state.label }}
-  </Badge>
+  <span
+    class="inline-flex w-fit shrink-0 items-center gap-1.5 font-medium whitespace-nowrap transition-colors duration-300"
+    :class="[INK[tone], size === 'md' ? 'h-6 text-small' : 'h-5.5 text-xs']"
+  >
+    <StatusDot :tone="tone" :live="pulse" />
+    <slot />
+  </span>
 </template>

@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { CollapsibleContent, type CollapsibleContentProps } from 'reka-ui'
-
-const props = defineProps<CollapsibleContentProps>()
+import { CollapsibleContent } from 'reka-ui'
 </script>
 
 <template>
-  <CollapsibleContent v-bind="props">
+  <!-- Whatever folds away slides open and shut the same way. -->
+  <CollapsibleContent
+    class="overflow-hidden data-[state=closed]:animate-close data-[state=open]:animate-open"
+  >
     <slot />
   </CollapsibleContent>
 </template>

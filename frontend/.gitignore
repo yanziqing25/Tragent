@@ -1,6 +1,0 @@
-node_modules/
-*.local
-*.log
-npm-debug.log*
-*.tsbuildinfo
-*.timestamp-*-*.mjs

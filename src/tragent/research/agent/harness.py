@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any
 
 from langchain.agents import AgentState, create_agent
 from langchain.agents.middleware import (
@@ -15,75 +15,27 @@ from langchain.agents.middleware import (
     ToolCallRequest,
     dynamic_prompt,
     hook_config,
-    wrap_model_call,
-    wrap_tool_call,
 )
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
-from tragent.research.agent.critic import (
+from tragent.research.agent.critic import critic_system_prompt
+from tragent.research.agent.events import AgentEvent, task_progress
+from tragent.research.agent.finalization import finish_stopped
+from tragent.research.agent.models import (
     MAX_CRITIC_AGENT_STEPS,
     MAX_CRITIC_TOOL_CALLS,
-    critic_system_prompt,
+    StopReason,
+    ToolObservation,
 )
-from tragent.research.agent.events import AgentEvent, emit_agent_event, workspace_status
-from tragent.research.agent.finalization import finish_budget_exhausted
-from tragent.research.agent.models import ToolObservation
 from tragent.research.agent.prompt import research_system_prompt
-from tragent.research.agent.tools import (
-    build_critic_tools,
-    build_research_revision_tools,
-    build_research_tools,
-)
-from tragent.research.agent.workspace import ResearchWorkspace, consume_agent_step
+from tragent.research.agent.tools import TOOLS, offered_tools
+from tragent.research.agent.workspace import AgentName, ResearchGraphContext, ResearchWorkspace
 from tragent.research.llm import TRANSIENT_MODEL_ERRORS
 
-type AgentKind = Literal["research", "critic"]
 logger = logging.getLogger(__name__)
-
-
-@wrap_model_call
-def require_single_tool_call(
-    request: ModelRequest[Any],
-    handler: Callable[[ModelRequest[Any]], ModelResponse],
-) -> ModelResponse:
-    """Request one required Tool call from the model provider."""
-
-    return handler(
-        request.override(
-            tool_choice="required",
-            model_settings={
-                **request.model_settings,
-                "parallel_tool_calls": False,
-                "strict": False,
-            },
-        )
-    )
-
-
-@wrap_tool_call
-def run_first_tool_call_only(
-    request: ToolCallRequest,
-    handler: Callable[[ToolCallRequest], ToolMessage | Command],
-) -> ToolMessage | Command:
-    """Run one Tool per step even when a provider returns several calls in one response."""
-
-    if request.tool_call["id"] == request.state["messages"][-1].tool_calls[0]["id"]:
-        return handler(request)
-    # Every call still gets its ToolMessage, and only one Tool updates the workspace.
-    name = request.tool_call["name"]
-    return ToolMessage(
-        ToolObservation(
-            tool_name=name,
-            status="rejected",
-            summary="Only the first Tool call of a step runs; call this Tool again next step.",
-        ).to_compact_json(),
-        tool_call_id=request.tool_call["id"],
-        name=name,
-        status="error",
-    )
 
 
 @dynamic_prompt
@@ -110,17 +62,13 @@ class RecoverableResearchError(RuntimeError):
 
 
 class TradingLoopMiddleware(AgentMiddleware[TradingAgentState, Any]):
-    """Charge the research budgets and end the loop at a handoff, verdict, or exhaustion."""
+    """Charge one Agent's budget, run one offered Tool a step, and end the loop at a handoff."""
 
     state_schema = TradingAgentState
 
-    def __init__(self, *, kind: AgentKind) -> None:
+    def __init__(self, *, kind: AgentName) -> None:
         super().__init__()
         self.kind = kind
-
-    @property
-    def name(self) -> str:
-        return f"{self.kind.title()}TradingLoop"
 
     @hook_config(can_jump_to=["end"])
     def before_model(
@@ -129,50 +77,61 @@ class TradingLoopMiddleware(AgentMiddleware[TradingAgentState, Any]):
         runtime: Runtime[Any],
     ) -> dict[str, Any] | None:
         workspace = ResearchWorkspace.model_validate(state["workspace"]).bind(runtime.context)
-        review_submitted = (
-            self.kind == "critic"
-            and bool(workspace.critic_rounds)
-            and workspace.critic_rounds[-1].review is not None
-        )
-        if workspace.result is not None or workspace.active_agent != self.kind or review_submitted:
+        if workspace.active_agent != self.kind:
             return {"jump_to": "end"}
-
-        if self.kind == "research":
-            if workspace.tool_calls >= workspace.budget.max_tool_calls:
-                return _exhausted(workspace, "The Tool call budget was exhausted.")
-            if not consume_agent_step(workspace):
-                return _exhausted(workspace, "The Agent step budget was exhausted.")
-        else:
-            review_round = workspace.critic_rounds[-1]
-            if (
-                review_round.agent_steps >= MAX_CRITIC_AGENT_STEPS
-                or review_round.tool_calls >= MAX_CRITIC_TOOL_CALLS
-            ):
-                return _exhausted(workspace, "The Critic review budget was exhausted.")
-            review_round.agent_steps += 1
-
-        emit_agent_event(
-            runtime.stream_writer,
-            AgentEvent(
-                source=("research_agent" if self.kind == "research" else "critic_agent"),
-                kind="decision",
-                message=(
-                    "Research Agent · Deciding the next Action..."
-                    if self.kind == "research"
-                    else "Critic Agent · Reviewing the research draft..."
-                ),
-                agent_status=workspace_status(workspace),
-            ),
+        spent = _spent_budget(workspace)
+        if spent is not None:
+            finish_stopped(workspace, "budget_exhausted", spent)
+            return {"workspace": workspace.model_dump(mode="json"), "jump_to": "end"}
+        workspace.active_turns.agent_steps += 1
+        runtime.stream_writer(
+            AgentEvent(source=f"{self.kind}_agent", progress=task_progress(workspace)).model_dump(
+                mode="json"
+            )
         )
         return {"workspace": workspace.model_dump(mode="json")}
+
+    @hook_config(can_jump_to=["model"])
+    def after_model(
+        self,
+        state: TradingAgentState,
+        runtime: Runtime[Any],
+    ) -> dict[str, Any] | None:
+        """Answer a reply without a usable Tool call, so the loop ends only at a handoff.
+
+        A call whose arguments are not valid JSON gets its parse error back as the Tool's result;
+        a reply with no call at all is asked for one. Either retry is charged as a new step.
+        """
+        reply = state["messages"][-1]
+        if not isinstance(reply, AIMessage) or reply.tool_calls:
+            return None
+        answers: list[AnyMessage] = [
+            _refused(
+                call,
+                "The arguments were not valid JSON; check every bracket and send the call again.",
+            )
+            for call in reply.invalid_tool_calls
+        ]
+        return {
+            "messages": answers or [HumanMessage("Reply with exactly one Tool call.")],
+            "jump_to": "model",
+        }
 
     def wrap_model_call(
         self,
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], ModelResponse],
     ) -> ModelResponse:
+        """Offer the model this step's Tools only, and ask for one call."""
+
+        offered = offered_tools(ResearchWorkspace.model_validate(request.state["workspace"]))
         try:
-            return handler(request)
+            return handler(
+                request.override(
+                    tools=[tool for tool in request.tools if tool.name in offered],
+                    model_settings={"parallel_tool_calls": False},
+                )
+            )
         except TRANSIENT_MODEL_ERRORS as error:
             logger.warning(
                 "Agent model request interrupted: agent=%s error_type=%s status_code=%s",
@@ -183,29 +142,58 @@ class TradingLoopMiddleware(AgentMiddleware[TradingAgentState, Any]):
         # Raised outside the handler so provider details never chain into the checkpoint.
         raise RecoverableResearchError()
 
+    def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command],
+    ) -> ToolMessage | Command:
+        """Run a step's first Tool call when the step offers it: a provider may still return
+        several, and a model may name one it saw earlier."""
 
-def _exhausted(workspace: ResearchWorkspace, reason: str) -> dict[str, Any]:
-    finish_budget_exhausted(workspace, reason)
-    return {"workspace": workspace.model_dump(mode="json"), "jump_to": "end"}
+        call = request.tool_call
+        if call["id"] != request.state["messages"][-1].tool_calls[0]["id"]:
+            return _refused(
+                call, "Only the first Tool call of a step runs; call this Tool again next step."
+            )
+        workspace = ResearchWorkspace.model_validate(request.state["workspace"])
+        if call["name"] not in offered_tools(workspace):
+            return _refused(call, "This Tool is not offered at this step.")
+        return handler(request)
 
 
-def build_agent_harness(
-    *,
-    model: BaseChatModel,
-    kind: AgentKind,
-    workspace: ResearchWorkspace,
-    context_schema: type[Any],
-) -> Any:
-    """Build one per-invocation standard ReAct subgraph for the active Agent."""
+def _spent_budget(workspace: ResearchWorkspace) -> StopReason | None:
+    """The budget that leaves the active Agent no further step."""
 
-    if kind == "research":
-        revising = bool(workspace.critic_rounds)
-        tools = build_research_revision_tools() if revising else build_research_tools()
-    else:
-        tools = build_critic_tools(workspace)
+    turns = workspace.active_turns
+    if workspace.active_agent == "critic":
+        spent = (
+            turns.agent_steps >= MAX_CRITIC_AGENT_STEPS or turns.tool_calls >= MAX_CRITIC_TOOL_CALLS
+        )
+        return "critic_budget_exhausted" if spent else None
+    if turns.tool_calls >= workspace.budget.max_tool_calls:
+        return "tool_budget_exhausted"
+    if turns.agent_steps >= workspace.budget.max_agent_steps:
+        return "step_budget_exhausted"
+    return None
+
+
+def _refused(call: dict[str, Any], reason: str) -> ToolMessage:
+    """A call that did not run, answered with why."""
+
+    return ToolMessage(
+        ToolObservation.rejected(reason).model_dump_json(),
+        tool_call_id=call["id"],
+        name=call["name"],
+        status="error",
+    )
+
+
+def build_agent_harness(model: BaseChatModel, kind: AgentName) -> Any:
+    """Compile one standard ReAct subgraph for an Agent; each step offers the Tools it may call."""
+
     return create_agent(
         model=model,
-        tools=tools,
+        tools=TOOLS,
         middleware=[
             TradingLoopMiddleware(kind=kind),
             # The one retry of a decision, which also covers a stream that drops midway, before
@@ -213,21 +201,8 @@ def build_agent_harness(
             ModelRetryMiddleware(
                 max_retries=2, retry_on=TRANSIENT_MODEL_ERRORS, on_failure="error"
             ),
-            require_single_tool_call,
-            run_first_tool_call_only,
             research_prompt if kind == "research" else critic_prompt,
         ],
-        context_schema=context_schema,
+        context_schema=ResearchGraphContext,
         name=f"{kind}_react_agent",
     )
-
-
-__all__ = [
-    "RecoverableResearchError",
-    "TradingAgentState",
-    "build_agent_harness",
-    "critic_prompt",
-    "require_single_tool_call",
-    "research_prompt",
-    "run_first_tool_call_only",
-]

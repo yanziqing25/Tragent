@@ -1,6 +1,5 @@
-# The infrastructure, which development runs alone with `docker compose up -d` while the apps run
-# on the host and reach it on localhost; with `--profile app`, the whole platform behind Nginx on
-# http://localhost:8080. Credentials come from the project's .env.
+# Start the development infrastructure with `docker compose up -d --wait`.
+# With `--profile app`, Nginx serves the full stack at http://localhost:8080.
 name: tragent
 
 # Every Python process shares one image and reaches the infrastructure by service name.
@@ -9,14 +8,14 @@ x-app: &app
   image: tragent-app
   profiles: [app]
   env_file: .env
-  environment:
+  environment: &app-env
     POSTGRES_HOST: postgres
-    REDIS_HOST: redis
+    REDIS_URL: redis://redis:6379/0
     KAFKA_BOOTSTRAP_SERVERS: kafka:19092
     S3_ENDPOINT_URL: http://seaweedfs:8333
     # Browsers download through Nginx, so links are signed for its address.
-    S3_PUBLIC_URL: http://localhost:8080
-    GATEWAY_NETWORK: tragent_default
+    S3_PUBLIC_URL: ${S3_PUBLIC_URL:-http://localhost:8080}
+    GATEWAY_NETWORK: ${COMPOSE_PROJECT_NAME}_default
   depends_on:
     postgres:
       condition: service_healthy
@@ -32,13 +31,13 @@ x-app: &app
 
 services:
   postgres:
-    image: pgvector/pgvector:pg18-trixie
+    image: pgvector/pgvector:pg19
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DATABASE}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql
     healthcheck:
@@ -48,10 +47,10 @@ services:
 
   redis:
     image: redis:alpine
-    # Redis also queues Celery runs, so every write is logged and flushed each second.
-    command: redis-server --appendonly yes --appendfsync everysec
+    # Redis also queues Celery runs, so every write is logged; the log is flushed each second.
+    command: redis-server --appendonly yes
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis-data:/data
     healthcheck:
@@ -66,26 +65,22 @@ services:
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
-      # The host's apps connect on localhost:9092; containers on kafka:19092.
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,INTERNAL://:19092
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,INTERNAL://kafka:19092
+      KAFKA_LISTENERS: INTERNAL://:19092,HOST://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:19092,HOST://127.0.0.1:9092
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT
-      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_LOG_DIRS: /var/lib/kafka/data
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     volumes:
       - kafka-data:/var/lib/kafka/data
     healthcheck:
       test:
         - CMD-SHELL
-        - /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null
+        - /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:19092 >/dev/null
       interval: 10s
       start_period: 20s
     restart: unless-stopped
@@ -100,6 +95,9 @@ services:
       AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
     ports:
       - "8333:8333"
+      # Master and filer web UIs; the filer UI has no auth, so they stay on loopback.
+      - "127.0.0.1:9333:9333"
+      - "127.0.0.1:8888:8888"
     volumes:
       - seaweedfs-data:/data
     healthcheck:
@@ -126,19 +124,55 @@ services:
 
   worker:
     <<: *app
-    command: celery -A tragent.worker worker --concurrency=16 --loglevel=info
+    command: celery -A tragent.worker worker --loglevel=info
 
   beat:
     <<: *app
-    command: celery -A tragent.worker beat --loglevel=info --schedule /tmp/celerybeat-schedule
+    command: celery -A tragent.worker beat --loglevel=info
 
   broker:
     <<: *app
     command: python -m tragent.trading.broker
+    # Python ignores SIGTERM as a container's first process. Killed, the broker would keep its place
+    # in the Kafka group, and cancels would wait some 40 seconds after a restart.
+    stop_signal: SIGINT
+    environment:
+      <<: *app-env
+      BROKER_METRICS_HOST: 0.0.0.0
+    # The broker rebuilds a stuck Gateway container through the host's Docker.
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    profiles: [monitoring]
+    ports:
+      - "127.0.0.1:9090:9090"
+    configs:
+      - source: prometheus
+        target: /etc/prometheus/prometheus.yml
+    volumes:
+      - broker-metrics:/prometheus
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    profiles: [monitoring]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/broker.json
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./monitoring/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/broker.json:/etc/grafana/dashboards/broker.json:ro
+    restart: unless-stopped
 
   web:
     build: frontend
-    image: tragent-web
     profiles: [app]
     ports:
       - "8080:80"
@@ -146,7 +180,19 @@ services:
       - api
     restart: unless-stopped
 
+configs:
+  # For a broker running on the host, set BROKER_METRICS_TARGET as in the README.
+  prometheus:
+    content: |
+      global:
+        scrape_interval: 5s
+      scrape_configs:
+        - job_name: broker
+          static_configs:
+            - targets: ["${BROKER_METRICS_TARGET:-broker:9108}"]
+
 volumes:
+  broker-metrics:
   postgres-data:
   redis-data:
   kafka-data:

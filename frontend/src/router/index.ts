@@ -4,7 +4,7 @@ import { pinia } from '@/stores'
 import { useAuthStore } from '@/stores/auth'
 
 const router = createRouter({
-  history: createWebHistory(import.meta.env.BASE_URL),
+  history: createWebHistory(),
   routes: [
     { path: '/', redirect: '/account' },
     { path: '/login', name: 'login', component: () => import('@/views/LoginView.vue') },
@@ -12,49 +12,49 @@ const router = createRouter({
       path: '/account',
       name: 'account',
       component: () => import('@/views/BrokerAccountView.vue'),
-      meta: { requiresAuth: true },
     },
     {
       path: '/strategies',
       name: 'strategies',
       component: () => import('@/views/StrategiesView.vue'),
-      meta: { requiresAuth: true },
     },
     {
       path: '/research',
       name: 'research',
       component: () => import('@/views/ResearchListView.vue'),
-      meta: { requiresAuth: true },
     },
     {
-      path: '/research/:threadId',
+      // A thread id is a UUID4, so any other id falls through to the not-found page.
+      path: '/research/:threadId([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})',
       name: 'task',
       component: () => import('@/views/TaskView.vue'),
-      meta: { requiresAuth: true },
-    },
-    {
-      path: '/research/:threadId/report',
-      name: 'report',
-      component: () => import('@/views/ReportView.vue'),
-      meta: { requiresAuth: true },
     },
     {
       path: '/diagnostics',
       name: 'diagnostics',
       component: () => import('@/views/DiagnosticsView.vue'),
-      meta: { requiresAuth: true },
+    },
+    {
+      path: '/:pathMatch(.*)*',
+      name: 'not-found',
+      component: () => import('@/views/NotFoundView.vue'),
     },
   ],
-  scrollBehavior: () => ({ top: 0 }),
 })
 
-export const authGuard = (to: Pick<RouteLocationNormalized, 'meta' | 'name'>) => {
+export const authGuard = async (to: Pick<RouteLocationNormalized, 'name'>) => {
   const auth = useAuthStore(pinia)
-  if (to.meta.requiresAuth && !auth.isAuthenticated) return { name: 'login' }
+  // Every page but the login needs a session. A new tab has no token of its own, but the browser
+  // may still hold the session's cookie.
+  if (to.name !== 'login' && !auth.isAuthenticated && !(await auth.renew())) {
+    return { name: 'login' }
+  }
   if (to.name === 'login' && auth.isAuthenticated) return { name: 'account' }
   return true
 }
 
 router.beforeEach(authGuard)
+// Each page opens at its top.
+router.afterEach(() => window.scrollTo({ top: 0 }))
 
 export default router

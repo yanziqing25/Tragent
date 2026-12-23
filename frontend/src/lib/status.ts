@@ -1,10 +1,11 @@
 import type {
   CriticVerdict,
+  DeploymentView,
   Order,
-  ResearchReportView,
   ResearchTaskView,
   TaskStatus,
 } from '@/api/types'
+import { t } from '@/i18n'
 
 export type Tone = 'neutral' | 'success' | 'info' | 'warning' | 'danger'
 
@@ -15,55 +16,68 @@ export interface StatusPresentation {
   pulse: boolean
 }
 
-const TASK_STATUS: Record<TaskStatus, Omit<StatusPresentation, 'pulse'>> = {
-  awaiting_clarification: { label: 'Needs clarification', tone: 'warning' },
-  awaiting_confirmation: { label: 'Awaiting confirmation', tone: 'warning' },
-  running: { label: 'Running', tone: 'info' },
-  selected: { label: 'Selected', tone: 'success' },
-  no_strategy: { label: 'No strategy', tone: 'neutral' },
-  critic_rejected: { label: 'Critic rejected', tone: 'danger' },
-  failed: { label: 'Failed', tone: 'danger' },
-  budget_exhausted: { label: 'Budget exhausted', tone: 'warning' },
-  rejected: { label: 'Rejected', tone: 'neutral' },
+const TASK_TONE: Record<TaskStatus, Tone> = {
+  awaiting_clarification: 'warning',
+  awaiting_confirmation: 'warning',
+  running: 'info',
+  selected: 'success',
+  no_strategy: 'neutral',
+  critic_rejected: 'danger',
+  failed: 'danger',
+  budget_exhausted: 'warning',
+  rejected: 'neutral',
 }
 
-/** A running task is queued, live, or paused at a checkpoint waiting for Resume. */
+/** A task a worker holds is queued or live, even before its status shows the decision it carries. */
 export const taskStatus = (
-  task: Pick<ResearchTaskView, 'status' | 'can_resume'> &
-    Partial<Pick<ResearchTaskView, 'run_state'>>,
+  task: Pick<ResearchTaskView, 'status' | 'can_resume' | 'run_state'>,
 ): StatusPresentation => {
-  if (task.status === 'running') {
-    if (task.run_state === 'queued') return { label: 'Queued', tone: 'neutral', pulse: true }
-    if (task.can_resume) return { label: 'Paused', tone: 'warning', pulse: false }
-    return { label: 'Running', tone: 'info', pulse: true }
-  }
-  return { ...TASK_STATUS[task.status], pulse: false }
+  if (task.run_state === 'queued')
+    return { label: t('status.task.queued'), tone: 'neutral', pulse: true }
+  // A run a worker holds is live, even where a stored summary still offers to resume it.
+  if (task.run_state === 'running' || (task.status === 'running' && !task.can_resume))
+    return { label: t('status.task.running'), tone: 'info', pulse: true }
+  if (task.status === 'running')
+    return { label: t('status.task.paused'), tone: 'warning', pulse: false }
+  return { label: t(`status.task.${task.status}`), tone: TASK_TONE[task.status], pulse: false }
 }
 
-export const CRITIC_VERDICT: Record<CriticVerdict, { label: string; tone: Tone }> = {
-  accept: { label: 'Accept', tone: 'success' },
-  revise: { label: 'Revise', tone: 'warning' },
-  reject: { label: 'Reject', tone: 'danger' },
+const VERDICT_TONE: Record<CriticVerdict, Tone> = {
+  accept: 'success',
+  revise: 'warning',
+  reject: 'danger',
 }
 
-export const criticReviewLabel = (status: ResearchReportView['critic_review_status']): string =>
-  ({
-    accepted: 'Critic accepted',
-    rejected: 'Critic rejected',
-    revision_requested: 'Revision requested',
-    incomplete: 'Critic review incomplete',
-    not_started: 'Critic review not started',
-  })[status ?? 'not_started']
+export const criticVerdict = (verdict: CriticVerdict) => ({
+  label: t(`status.verdict.${verdict}`),
+  tone: VERDICT_TONE[verdict],
+})
 
-export const ORDER_STATUS: Record<Order['status'], { label: string; tone: Tone }> = {
-  pending_submit: { label: 'Sending', tone: 'neutral' },
-  submitted: { label: 'Working', tone: 'info' },
-  partially_filled: { label: 'Partly filled', tone: 'info' },
-  filled: { label: 'Filled', tone: 'success' },
-  cancelled: { label: 'Cancelled', tone: 'neutral' },
-  rejected: { label: 'Rejected', tone: 'danger' },
+const ORDER_TONE: Record<Order['status'], Tone> = {
+  pending_submit: 'neutral',
+  submitted: 'info',
+  partially_filled: 'info',
+  filled: 'success',
+  cancelled: 'neutral',
+  rejected: 'danger',
 }
+
+export const orderStatus = (status: Order['status']) => ({
+  label: t(`status.order.${status}`),
+  tone: ORDER_TONE[status],
+})
 
 /** An order the broker may still fill, so it can be cancelled. */
 export const isOpenOrder = (order: Pick<Order, 'status'>) =>
   !['filled', 'cancelled', 'rejected'].includes(order.status)
+
+const DEPLOYMENT_TONE: Record<DeploymentView['status'], Tone> = {
+  active: 'success',
+  paused: 'warning',
+  stopped: 'neutral',
+}
+
+export const deploymentStatus = (status: DeploymentView['status']) => ({
+  label: t(`status.deployment.${status}`),
+  tone: DEPLOYMENT_TONE[status],
+})

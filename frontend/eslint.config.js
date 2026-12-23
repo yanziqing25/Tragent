@@ -1,11 +1,9 @@
 import eslint from '@eslint/js'
-import { defineConfig, globalIgnores } from 'eslint/config'
-import eslintConfigPrettier from 'eslint-config-prettier'
+import { defineConfig } from 'eslint/config'
 import pluginVue from 'eslint-plugin-vue'
 import tseslint from 'typescript-eslint'
 
 export default defineConfig(
-  globalIgnores(['dist/']),
   eslint.configs.recommended,
   tseslint.configs.recommended,
   pluginVue.configs['flat/essential'],
@@ -33,5 +31,4 @@ export default defineConfig(
       'vue/multi-word-component-names': 'off',
     },
   },
-  eslintConfigPrettier,
 )

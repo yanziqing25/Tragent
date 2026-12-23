@@ -1,19 +1,18 @@
 """The PostgreSQL connection pool shared by every module."""
 
-from psycopg import Connection
+from psycopg import AsyncConnection, Connection
 from psycopg.rows import DictRow, dict_row
-from psycopg_pool import ConnectionPool
+from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
 from tragent.config import Settings
 
 type DatabaseConnection = Connection[DictRow]
 type DatabasePool = ConnectionPool[DatabaseConnection]
+type AsyncDatabasePool = AsyncConnectionPool[AsyncConnection[DictRow]]
 
 
-def build_connection_pool(settings: Settings) -> DatabasePool:
-    """Create the application pool without opening connections at import time."""
-
-    return ConnectionPool(
+def _options(settings: Settings) -> dict:
+    return dict(
         kwargs={
             "host": settings.postgres_host,
             "port": settings.postgres_port,
@@ -24,16 +23,21 @@ def build_connection_pool(settings: Settings) -> DatabasePool:
             "prepare_threshold": 0,
             "row_factory": dict_row,
         },
-        min_size=settings.postgres_pool_min_size,
+        min_size=1,
         max_size=settings.postgres_pool_max_size,
-        timeout=settings.postgres_pool_timeout_seconds,
         open=False,
-        check=ConnectionPool.check_connection,
         name="trading-postgres",
     )
 
 
-__all__ = [
-    "DatabasePool",
-    "build_connection_pool",
-]
+def build_connection_pool(
+    settings: Settings, *, size: tuple[int, int] | None = None
+) -> DatabasePool:
+    options = _options(settings)
+    if size is not None:
+        options["min_size"], options["max_size"] = size
+    return ConnectionPool(**options, check=ConnectionPool.check_connection)
+
+
+def build_async_connection_pool(settings: Settings) -> AsyncDatabasePool:
+    return AsyncConnectionPool(**_options(settings), check=AsyncConnectionPool.check_connection)

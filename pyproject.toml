@@ -1,34 +1,47 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tragent"
 version = "0.1.0"
-description = "Durable AI agent system for US equity strategy research"
+description = "Research US equity strategies with LLM agents and trade them through Interactive Brokers and Futu"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "alembic",
     "langchain",
+    "langchain-core",
+    "langchain-deepseek",
     "langchain-openai",
     "langchain-text-splitters",
+    "langgraph",
     "langgraph-checkpoint-postgres",
+    "langsmith",
+    "numpy",
+    "openai",
+    "pandas",
+    "prometheus-client",
     "psycopg[binary,pool]",
+    "pyarrow",
+    "pydantic",
     "pydantic-settings",
+    "redis",
     "yfinance",
     "exchange-calendars",
     "fastapi",
     "uvicorn",
     "PyJWT",
+    "alpaca-py",
     "beautifulsoup4",
-    "feedparser",
     "edgartools",
-    "httpx",
+    "httpx2",
     "ib_async",
+    "authlib",
     "docker",
     "confluent-kafka",
     "boto3",
+    "botocore",
     "python-multipart",
     "celery[redis]",
 ]
@@ -36,13 +49,13 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "fakeredis[lua]",
-    "httpx2",
     "pytest",
     "ruff",
 ]
 
-[tool.setuptools.packages.find]
-where = ["src"]
+# Migrations cover the application's own tables; LangGraph creates its own at startup.
+[tool.alembic]
+script_location = "%(here)s/migrations"
 
 [tool.pytest.ini_options]
 addopts = "-q"

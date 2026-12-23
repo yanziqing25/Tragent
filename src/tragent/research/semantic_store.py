@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from langchain_openai import OpenAIEmbeddings
 from langgraph.store.postgres import PostgresStore
 
 from tragent.config import Settings
-
-if TYPE_CHECKING:
-    from tragent.db import DatabasePool
+from tragent.db import DatabasePool
 
 
 def build_embeddings(settings: Settings) -> OpenAIEmbeddings:
@@ -31,6 +27,3 @@ def build_semantic_store(pool: DatabasePool, settings: Settings) -> PostgresStor
             "fields": ["text"],
         },
     )
-
-
-__all__ = ["build_embeddings", "build_semantic_store"]

@@ -9,28 +9,38 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Annotated, Literal, Self
+from datetime import datetime, timedelta
+from http import HTTPStatus
+from typing import Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, model_validator
+from psycopg.types.json import Jsonb
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
-from tragent.db import DatabasePool
+from tragent.db import AsyncDatabasePool, DatabaseConnection, DatabasePool
+from tragent.notices import Notice, Refused, notice
+from tragent.quant.models import Symbol
+from tragent.quant.sessions import next_us_open
 
 Status = Literal[
     "pending_submit", "submitted", "partially_filled", "filled", "cancelled", "rejected"
 ]
+Side = Literal["buy", "sell"]
+# "moo" is a market order for the opening auction.
+OrderType = Literal["market", "limit", "moo"]
 FINAL_STATUSES = frozenset({"filled", "cancelled", "rejected"})
+# The orders whose broker has not finished with them.
+WORKING = "status NOT IN ('filled', 'cancelled', 'rejected')"
+# An order the user placed by hand meant to trade now, so one that cannot be sent waits a minute; a
+# market-on-open order waits until IBKR stops taking orders for the opening auction.
+_SEND_WITHIN = timedelta(minutes=1)
+_OPENING_AUCTION_CUTOFF = timedelta(minutes=2)
 
 _COLUMNS = """
-    id, user_id, client_order_id, symbol, side, order_type, quantity::float8, limit_price::float8,
-    status, filled_quantity::float8, avg_fill_price::float8, ib_order_id, error, deployment_id,
-    created_at, updated_at
+    id, user_id, broker_account_id, client_order_id, symbol, side, order_type, quantity::float8,
+    limit_price::float8, status, filled_quantity::float8, avg_fill_price::float8, broker_order_id,
+    error, deployment_id, created_at, updated_at
 """
-
-
-class NoAccountError(Exception):
-    """The user has no linked broker account to send orders to."""
 
 
 class OrderRequest(BaseModel):
@@ -38,14 +48,10 @@ class OrderRequest(BaseModel):
 
     # Chosen by the client once per order, so a retried request finds the order it already made.
     client_order_id: UUID
-    symbol: Annotated[
-        str,
-        StringConstraints(
-            strip_whitespace=True, to_upper=True, pattern=r"^[A-Za-z][A-Za-z.]{0,9}$"
-        ),
-    ]
-    side: Literal["buy", "sell"]
-    order_type: Literal["market", "limit"]
+    broker_account_id: int
+    symbol: Symbol
+    side: Side
+    order_type: OrderType
     quantity: int = Field(gt=0)
     limit_price: float | None = Field(default=None, gt=0)
 
@@ -55,26 +61,42 @@ class OrderRequest(BaseModel):
             raise ValueError("a limit order needs a limit price, and a market order takes none")
         return self
 
+    def insert_params(self, user_id: int, deployment_id: int | None) -> dict:
+        return dict(user_id=user_id, deployment_id=deployment_id, **self.model_dump())
+
 
 @dataclass(frozen=True, slots=True)
 class Order:
     id: int
     user_id: int
+    broker_account_id: int
     client_order_id: UUID
     symbol: str
-    side: Literal["buy", "sell"]
-    order_type: Literal["market", "limit"]
+    side: Side
+    order_type: OrderType
     quantity: float
     limit_price: float | None
     status: Status
     filled_quantity: float
     avg_fill_price: float | None
-    ib_order_id: int | None
-    error: str | None
+    broker_order_id: str | None
+    error: Notice | None
     # The strategy deployment that placed it, or None for a manual order.
     deployment_id: int | None
     created_at: datetime
     updated_at: datetime
+
+    @property
+    def unsent(self) -> bool:
+        return self.status == "pending_submit" and self.broker_order_id is None
+
+    @property
+    def send_by(self) -> datetime:
+        """When it is rejected if it is still unsent."""
+
+        if self.order_type == "moo":
+            return next_us_open(self.created_at) - _OPENING_AUCTION_CUTOFF
+        return self.created_at + _SEND_WITHIN
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,36 +131,44 @@ def next_status(current: Status, reported: Status | None, filled: float, quantit
     return current
 
 
+# A strategy order and its deployment's pause must serialize. FOR KEY SHARE would
+# allow a concurrent UPDATE of status.
+LOCK_ACTIVE = "SELECT 1 FROM deployments WHERE id = %s AND status = 'active' FOR SHARE"
+INSERT_ORDER = f"""
+    INSERT INTO orders (
+        user_id, broker_account_id, client_order_id, symbol, side, order_type, quantity,
+        limit_price, deployment_id
+    ) VALUES (
+        %(user_id)s, %(broker_account_id)s, %(client_order_id)s, %(symbol)s, %(side)s,
+        %(order_type)s, %(quantity)s, %(limit_price)s, %(deployment_id)s
+    )
+    ON CONFLICT (user_id, client_order_id) DO NOTHING
+    RETURNING {_COLUMNS}
+"""
+
+
 def create_order(
     pool: DatabasePool, user_id: int, request: OrderRequest, deployment_id: int | None = None
-) -> tuple[Order, bool]:
-    """Save a new order, or return the one this idempotency key already made, and whether it is new."""
+) -> tuple[Order | None, bool]:
+    """Return the saved order and whether it is new. A paused strategy cannot place one."""
 
     with pool.connection() as connection, connection.transaction():
-        linked = connection.execute(
-            "SELECT 1 FROM broker_accounts WHERE user_id = %s", (user_id,)
+        if deployment_id is not None:
+            if not connection.execute(LOCK_ACTIVE, (deployment_id,)).fetchone():
+                return None, False
+        account = connection.execute(
+            """SELECT broker, environment FROM broker_accounts
+               WHERE id = %s AND user_id = %s AND linked FOR SHARE""",
+            (request.broker_account_id, user_id),
         ).fetchone()
-        if linked is None:
-            raise NoAccountError
+        if account is None:
+            raise Refused(HTTPStatus.CONFLICT, notice("account_not_linked"))
+        if account["environment"] != "paper" or (
+            account["broker"] == "futu" and request.order_type == "moo"
+        ):
+            raise Refused(HTTPStatus.CONFLICT, notice("broker_unsupported"))
         row = connection.execute(
-            f"""
-            INSERT INTO orders (
-                user_id, client_order_id, symbol, side, order_type, quantity, limit_price,
-                deployment_id
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (user_id, client_order_id) DO NOTHING
-            RETURNING {_COLUMNS}
-            """,
-            (
-                user_id,
-                request.client_order_id,
-                request.symbol,
-                request.side,
-                request.order_type,
-                request.quantity,
-                request.limit_price,
-                deployment_id,
-            ),
+            INSERT_ORDER, request.insert_params(user_id, deployment_id)
         ).fetchone()
         if row is not None:
             return Order(**row), True
@@ -157,39 +187,86 @@ def get_order(pool: DatabasePool, order_id: int) -> Order | None:
     return Order(**row) if row else None
 
 
-def list_orders(pool: DatabasePool, user_id: int, limit: int) -> list[Order]:
-    with pool.connection() as connection:
-        rows = connection.execute(
-            f"SELECT {_COLUMNS} FROM orders WHERE user_id = %s ORDER BY created_at DESC LIMIT %s",
-            (user_id, limit),
-        ).fetchall()
-    return [Order(**row) for row in rows]
-
-
-def unsent_orders(pool: DatabasePool, older_than_seconds: float) -> list[Order]:
-    """Orders saved this long ago that never reached a Gateway."""
+def list_orders(pool: DatabasePool, account_id: int, limit: int) -> list[Order]:
+    """The account's orders, those still open before the finished ones, each newest first."""
 
     with pool.connection() as connection:
         rows = connection.execute(
             f"""
-            SELECT {_COLUMNS} FROM orders
-            WHERE status = 'pending_submit' AND ib_order_id IS NULL
-                AND created_at < now() - make_interval(secs => %s)
-            ORDER BY id
+            SELECT {_COLUMNS} FROM orders WHERE broker_account_id = %s
+            ORDER BY {WORKING} DESC, created_at DESC LIMIT %s
             """,
-            (older_than_seconds,),
-        ).fetchall()
+            (account_id, limit),
+        )
+        return [Order(**row) for row in rows]
+
+
+def deployed_orders(connection: DatabaseConnection, user_id: int) -> list[Order]:
+    """The working orders of the user's deployments, but not the closing ones of stopped ones."""
+
+    rows = connection.execute(
+        f"""SELECT {_COLUMNS} FROM orders WHERE user_id = %s AND {WORKING} AND deployment_id IN
+            (SELECT id FROM deployments WHERE status <> 'stopped') ORDER BY id""",
+        (user_id,),
+    )
     return [Order(**row) for row in rows]
 
 
-def apply_report(
-    pool: DatabasePool,
+_WORKING_ORDERS = (
+    f"SELECT {_COLUMNS} FROM orders WHERE broker_account_id = %s AND {WORKING} ORDER BY id"
+)
+
+
+def working_orders(connection: DatabaseConnection, account_id: int) -> list[Order]:
+    return [Order(**row) for row in connection.execute(_WORKING_ORDERS, (account_id,))]
+
+
+async def pending(pool: AsyncDatabasePool, account_id: int) -> list[Order]:
+    """``working_orders`` for the broker process."""
+
+    async with pool.connection() as connection:
+        rows = await connection.execute(_WORKING_ORDERS, (account_id,))
+        return [Order(**row) async for row in rows]
+
+
+def still_working(pool: DatabasePool, ids: list[int]) -> bool:
+    with pool.connection() as connection:
+        row = connection.execute(
+            f"SELECT 1 FROM orders WHERE id = ANY(%s) AND {WORKING} LIMIT 1", (ids,)
+        ).fetchone()
+    return row is not None
+
+
+def abandon(pool: DatabasePool, account_id: int, error: Notice) -> list[Order]:
+    with pool.connection() as connection:
+        rows = connection.execute(
+            f"""UPDATE orders SET status = 'cancelled', error = %s, updated_at = now()
+            WHERE broker_account_id = %s AND {WORKING} RETURNING {_COLUMNS}""",
+            (Jsonb(error), account_id),
+        )
+        return [Order(**row) for row in rows]
+
+
+async def working_order(pool: AsyncDatabasePool, account_id: int, order_id: int) -> Order | None:
+    async with pool.connection() as connection:
+        cursor = await connection.execute(
+            f"""SELECT {_COLUMNS} FROM orders
+                WHERE id = %s AND broker_account_id = %s AND {WORKING}""",
+            (order_id, account_id),
+        )
+        row = await cursor.fetchone()
+    return Order(**row) if row else None
+
+
+async def apply_report(
+    pool: AsyncDatabasePool,
+    account_id: int,
     order_id: int,
     *,
     reported: Status | None = None,
     fills: Sequence[Fill] = (),
-    ib_order_id: int | None = None,
-    error: str | None = None,
+    broker_order_id: str | None = None,
+    error: Notice | None = None,
 ) -> Order | None:
     """Record what the broker reported about an order; return the order if that changed it.
 
@@ -197,48 +274,64 @@ def apply_report(
     keyed by the broker's execution ID and the status moves only as ``next_status`` allows.
     """
 
-    with pool.connection() as connection, connection.transaction():
-        order = connection.execute(
-            f"SELECT {_COLUMNS} FROM orders WHERE id = %s FOR UPDATE", (order_id,)
-        ).fetchone()
-        with connection.cursor() as cursor:
-            cursor.executemany(
-                """
-                INSERT INTO executions (exec_id, order_id, shares, price, commission, executed_at)
-                VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (exec_id) DO UPDATE SET commission = EXCLUDED.commission
-                """,
-                [
-                    (
-                        fill.exec_id,
-                        order_id,
-                        fill.shares,
-                        fill.price,
-                        fill.commission,
-                        fill.executed_at,
-                    )
-                    for fill in fills
-                ],
-            )
-        totals = connection.execute(
+    async with pool.connection() as connection, connection.transaction():
+        cursor = await connection.execute(
+            """SELECT status, quantity::float8, error FROM orders
+               WHERE id = %s AND broker_account_id = %s FOR UPDATE""",
+            (order_id, account_id),
+        )
+        order = await cursor.fetchone()
+        # A Gateway may replay an order absent from this account's local ledger.
+        if order is None:
+            return None
+        # What went wrong with an order that works on is over; an ended one keeps its reason.
+        if error is None and order["status"] in FINAL_STATUSES:
+            error = order["error"]
+        if fills:
+            async with connection.cursor() as cursor:
+                # A repeated fill brings its commission, or for Futu the order's total so far.
+                await cursor.executemany(
+                    """
+                    INSERT INTO executions
+                        (exec_id, order_id, shares, price, commission, executed_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (exec_id) DO UPDATE SET
+                        shares = excluded.shares, price = excluded.price,
+                        commission = coalesce(excluded.commission, executions.commission),
+                        executed_at = excluded.executed_at
+                    """,
+                    [
+                        (
+                            fill.exec_id,
+                            order_id,
+                            fill.shares,
+                            fill.price,
+                            fill.commission,
+                            fill.executed_at,
+                        )
+                        for fill in fills
+                    ],
+                )
+        cursor = await connection.execute(
             """
             SELECT coalesce(sum(shares), 0)::float8 AS filled,
                 (sum(shares * price) / nullif(sum(shares), 0))::float8 AS average
             FROM executions WHERE order_id = %s
             """,
             (order_id,),
-        ).fetchone()
+        )
+        totals = await cursor.fetchone()
         status = next_status(order["status"], reported, totals["filled"], order["quantity"])
-        row = connection.execute(
+        cursor = await connection.execute(
             f"""
             UPDATE orders SET
                 status = %(status)s, filled_quantity = %(filled)s, avg_fill_price = %(average)s,
-                ib_order_id = coalesce(ib_order_id, %(ib_order_id)s),
-                error = coalesce(%(error)s, error), updated_at = now()
-            WHERE id = %(id)s AND (status, filled_quantity, avg_fill_price, ib_order_id, error)
+                broker_order_id = coalesce(broker_order_id, %(broker_order_id)s),
+                error = %(error)s::jsonb, updated_at = now()
+            WHERE id = %(id)s AND (status, filled_quantity, avg_fill_price, broker_order_id, error)
                 IS DISTINCT FROM (
                     %(status)s, %(filled)s::numeric, %(average)s::numeric,
-                    coalesce(ib_order_id, %(ib_order_id)s), coalesce(%(error)s, error)
+                    coalesce(broker_order_id, %(broker_order_id)s), %(error)s::jsonb
                 )
             RETURNING {_COLUMNS}
             """,
@@ -247,25 +340,9 @@ def apply_report(
                 "status": status,
                 "filled": totals["filled"],
                 "average": totals["average"],
-                "ib_order_id": ib_order_id,
-                "error": error,
+                "broker_order_id": broker_order_id,
+                "error": None if error is None else Jsonb(error),
             },
-        ).fetchone()
+        )
+        row = await cursor.fetchone()
     return Order(**row) if row else None
-
-
-__all__ = [
-    "FINAL_STATUSES",
-    "Fill",
-    "NoAccountError",
-    "Order",
-    "OrderRequest",
-    "Status",
-    "apply_report",
-    "create_order",
-    "get_order",
-    "list_orders",
-    "next_status",
-    "order_json",
-    "unsent_orders",
-]

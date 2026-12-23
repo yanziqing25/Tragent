@@ -1,63 +1,51 @@
-"""Research strategies deployed to paper trading.
+"""Research results deployed to trade a paper account, from deploying one to stopping it.
 
-A deployment starts flat and acts only on signals that arrive after it. Each trading morning it
-reads its strategy's signal on the latest completed daily bar, moves its own tranche count by
-that signal, and orders the difference between its target and the shares its own fills hold, so
-a user's other holdings of the symbol are never touched. A market order placed before the open
-fills at the open, as the backtest assumes. One run per session, and an idempotency key derived
-from the session, mean a repeated run that day finds what it already did.
+A deployment freezes a policy: the strategy a research task selected on one symbol. It trades on
+its own ledger, the capital plus the cash and shares of its own fills, so gains compound and
+nothing else in the account is touched. ``deployment_runs`` does the trading.
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
-from math import floor
+from datetime import UTC, date, datetime, time, timedelta
+from http import HTTPStatus
+from time import monotonic, sleep
 from typing import Literal
-from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
-from zoneinfo import ZoneInfo
+from uuid import NAMESPACE_URL, uuid5
 
-import exchange_calendars as xcals
 from confluent_kafka import Producer
+from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
+from redis import Redis
 
-from tragent.db import DatabasePool
-from tragent.quant.market_data import MarketDataProvider, latest_completed_us_market_session
-from tragent.quant.models import StrategyName, build_strategy_config
-from tragent.quant.strategies import generate_trade_signals, required_warmup_bars
+from tragent import accounts
+from tragent.db import AsyncDatabasePool, DatabaseConnection, DatabasePool
+from tragent.notices import Notice, Refused, notice
+from tragent.quant.events import next_earnings
+from tragent.quant.models import IntradayRsiConfig
+from tragent.quant.sessions import EASTERN, XNYS, us_session
 from tragent.research.reporting import ResearchReportView
-from tragent.trading import messaging, orders, store
+from tragent.trading import messaging, orders
+from tragent.trading.deployment_ledger import read_book, read_books
+from tragent.trading.deployment_targets import Policy
 
 logger = logging.getLogger(__name__)
 
+# Long enough for a broker to confirm cancellations; an unreachable one never will.
+_CANCEL_WAIT_SECONDS = 10
+_POLL_SECONDS = 0.25
 Status = Literal["active", "paused", "stopped"]
-RUN_TIME = (9, 0)
-EASTERN = ZoneInfo("America/New_York")
-_CALENDAR = xcals.get_calendar("XNYS")
+# Early enough for the market-on-open orders to go out well before the opening auction closes.
+RUN_TIME = (8, 0)
+FUTU_RUN_TIME = (9, 30)
 
 _COLUMNS = """
-    d.id, d.user_id, d.thread_id, d.symbol, d.strategy_name, d.parameters, d.position_tranches,
-    d.capital::float8, d.tranches, d.status, d.created_at
+    d.id, d.user_id, d.thread_id, d.policy, d.capital::float8, d.status, d.created_at,
+    d.broker_account_id,
+    (SELECT broker FROM broker_accounts WHERE id = d.broker_account_id) AS broker
 """
-# Signed shares and net cash of a deployment's fills.
-_FILLS = """
-    LEFT JOIN LATERAL (
-        SELECT
-            coalesce(sum(CASE o.side WHEN 'buy' THEN e.shares ELSE -e.shares END), 0)::float8
-                AS held_shares,
-            coalesce(sum(
-                CASE o.side WHEN 'buy' THEN -e.shares * e.price ELSE e.shares * e.price END
-                - coalesce(e.commission, 0)
-            ), 0)::float8 AS net_cash
-        FROM executions e JOIN orders o ON o.id = e.order_id
-        WHERE o.deployment_id = d.id
-    ) fills ON true
-"""
-
-
-class NotDeployableError(Exception):
-    """The research task or request cannot become a deployment; the message says why."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,33 +53,59 @@ class Deployment:
     id: int
     user_id: int
     thread_id: str
-    symbol: str
-    strategy_name: StrategyName
-    parameters: dict[str, int | float]
-    position_tranches: int
+    policy: Policy
     capital: float
-    tranches: int
     status: Status
     created_at: datetime
+    broker_account_id: int
+    broker: accounts.BrokerName
+
+
+@dataclass(frozen=True, slots=True)
+class MissedOrder:
+    """The latest run's order, which ended without a fill."""
+
+    side: orders.Side
+    quantity: float
+    error: Notice | None
 
 
 @dataclass(frozen=True, slots=True)
 class DeploymentView(Deployment):
-    held_shares: float
-    # The fills' cash in and out plus the held shares at the last synced price.
-    pnl: float | None
+    # The ledger and its backtest at the latest run's closes; None before the first run.
+    equity: float | None
+    replay_equity: float | None
+    # Every run's ledger and backtest equity, oldest first, which the list draws.
+    equity_curve: list[float]
+    replay_curve: list[float]
+    # The shares of the symbol the deployment's ledger holds.
+    shares: float
+    # The latest run's session and why it held back, if it did, or its order if none of it filled.
+    last_session: date | None
+    last_note: Notice | None
+    missed_order: MissedOrder | None
+    # Whether a running deployment that avoids earnings has no confirmed date for the next one,
+    # so it will not go flat before it.
+    earnings_unknown: bool
 
 
 @dataclass(frozen=True, slots=True)
 class Run:
     session: date
-    signal: int | None
-    tranches: int
+    # The ledger at the latest close before the run traded, and the backtest since the first run.
+    equity: float | None
+    replay_equity: float | None
+    note: Notice | None
+    # A rebalancing run's target shares and the shares held before it; None on a run that held.
     target_shares: int | None
-    held_shares: float
-    order_id: int | None
-    note: str | None
-    ran_at: datetime
+    held_shares: float | None
+    order_status: orders.Status | None
+    # The session's open, read the next morning, which the fill is measured against.
+    open_price: float | None
+    fill_price: float | None
+    # The session's finished orders that traded, and those that ended without trading.
+    filled_orders: int
+    missed_orders: int
 
 
 def deploy(
@@ -99,55 +113,128 @@ def deploy(
     user_id: int,
     thread_id: str,
     report: ResearchReportView,
-    position_tranches: int,
     capital: float,
+    broker_account_id: int,
 ) -> Deployment:
-    """Deploy the strategy a research task selected and its Critic accepted."""
+    """Deploy the strategy a research task selected and its Critic accepted, unless the task's
+    result is already deployed and not stopped."""
 
-    if report.critic_review_status != "accepted" or report.selected_candidate_id is None:
-        raise NotDeployableError("Only a strategy the Critic accepted can be deployed")
-    if report.bar_interval != "1d":
-        raise NotDeployableError("Only daily strategies can be deployed")
-    candidate = next(c for c in report.candidates if c.id == report.selected_candidate_id)
-    available = _available_funds(pool, user_id)
+    # Only a study the Critic accepted has a selected candidate.
+    if report.selected_candidate_id is None:
+        raise Refused(HTTPStatus.CONFLICT, notice("deploy_not_accepted"))
+    policy = _policy(report)
+    account = next(
+        (a for a in accounts.linked_accounts(pool, user_id) if a.id == broker_account_id), None
+    )
+    if account is None:
+        raise Refused(HTTPStatus.CONFLICT, notice("account_not_linked"))
+    if account.environment != "paper" or (account.broker == "futu" and policy.bar_interval != "1d"):
+        raise Refused(HTTPStatus.CONFLICT, notice("broker_unsupported"))
+    snapshot, _synced_at = accounts.last_snapshot(pool, account.id)
+    available = (snapshot and snapshot.balances.available_funds) or 0
     if capital > available:
-        raise NotDeployableError(f"The capital exceeds the available funds of {available:,.2f}")
-    with pool.connection() as connection:
-        row = connection.execute(
-            f"""
-            INSERT INTO deployments AS d (
-                user_id, thread_id, symbol, strategy_name, parameters, position_tranches, capital
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
-            RETURNING {_COLUMNS}
-            """,
-            (
-                user_id,
-                thread_id,
-                report.symbol,
-                candidate.strategy_name,
-                Jsonb(candidate.parameters),
-                position_tranches,
-                capital,
-            ),
-        ).fetchone()
-    return Deployment(**row)
+        raise Refused(
+            HTTPStatus.CONFLICT,
+            notice("deploy_capital_exceeds_funds", available=f"{available:,.2f}"),
+        )
+    try:
+        with pool.connection() as connection:
+            if account.broker == "futu" and _opposes_another(connection, account.id, policy):
+                raise Refused(HTTPStatus.CONFLICT, notice("deploy_opposite", symbol=policy.symbol))
+            row = connection.execute(
+                f"""
+                INSERT INTO deployments AS d (user_id, thread_id, policy, capital, broker_account_id)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING {_COLUMNS}
+                """,
+                (user_id, thread_id, Jsonb(policy.model_dump(mode="json")), capital, account.id),
+            ).fetchone()
+    except UniqueViolation:
+        raise Refused(HTTPStatus.CONFLICT, notice("deploy_already_deployed")) from None
+    return _deployment(row)
+
+
+def _policy(report: ResearchReportView) -> Policy:
+    candidate = next(c for c in report.candidates if c.id == report.selected_candidate_id)
+    return Policy(
+        costs=report.costs,
+        symbol=report.symbol,
+        strategy=candidate.rule or IntradayRsiConfig(policy=candidate.strategy_name),
+        direction=report.direction,
+        bar_interval=report.bar_interval,
+        avoid_earnings=report.avoid_earnings,
+        avoid_fed_decisions=report.avoid_fed_decisions,
+    )
+
+
+def _opposes_another(connection: DatabaseConnection, account_id: int, policy: Policy) -> bool:
+    """Whether another deployment on the account may hold the other side of the symbol.
+
+    Futu nets an account's shares and refuses a sale beyond them, so one side's close could be
+    refused while the other side holds. A two-way strategy takes both sides.
+    """
+
+    row = connection.execute(
+        """SELECT 1 FROM deployments WHERE broker_account_id = %s AND status <> 'stopped'
+           AND policy->>'symbol' = %s AND (policy->>'direction' <> %s OR %s = 'both')""",
+        (account_id, policy.symbol, policy.direction, policy.direction),
+    ).fetchone()
+    return row is not None
 
 
 def list_deployments(pool: DatabasePool, user_id: int) -> list[DeploymentView]:
     with pool.connection() as connection:
         rows = connection.execute(
             f"""
-            SELECT {_COLUMNS}, fills.held_shares,
-                fills.net_cash + CASE WHEN fills.held_shares = 0 THEN 0
-                    ELSE fills.held_shares * p.market_price::float8 END AS pnl
+            SELECT {_COLUMNS}, curve.*, last.*
             FROM deployments d
-            {_FILLS}
-            LEFT JOIN positions p ON p.user_id = d.user_id AND p.symbol = d.symbol
+            CROSS JOIN LATERAL (
+                SELECT
+                    coalesce(array_agg(equity::float8 ORDER BY session)
+                        FILTER (WHERE equity IS NOT NULL), '{{}}') AS equity_curve,
+                    coalesce(array_agg(replay_equity::float8 ORDER BY session)
+                        FILTER (WHERE replay_equity IS NOT NULL), '{{}}') AS replay_curve
+                FROM deployment_runs WHERE deployment_id = d.id
+            ) curve
+            LEFT JOIN LATERAL (
+                SELECT r.session AS last_session, r.note AS last_note,
+                    CASE WHEN o.status IN ('cancelled', 'rejected') AND o.filled_quantity = 0
+                        THEN jsonb_build_object(
+                            'side', o.side, 'quantity', o.quantity, 'error', o.error)
+                    END AS missed_order
+                FROM deployment_runs r LEFT JOIN orders o ON o.id = r.order_id
+                WHERE r.deployment_id = d.id ORDER BY r.session DESC LIMIT 1
+            ) last ON true
             WHERE d.user_id = %s ORDER BY d.created_at DESC
             """,
             (user_id,),
         ).fetchall()
-    return [DeploymentView(**row) for row in rows]
+        books = read_books(connection, {row["id"]: row["capital"] for row in rows})
+    return [_view(row, books[row["id"]].shares) for row in rows]
+
+
+def _view(row: dict, shares: float) -> DeploymentView:
+    policy, missed = Policy.model_validate(row["policy"]), row["missed_order"]
+    return DeploymentView(
+        **row | {"policy": policy, "missed_order": MissedOrder(**missed) if missed else None},
+        equity=row["equity_curve"][-1] if row["equity_curve"] else None,
+        replay_equity=row["replay_curve"][-1] if row["replay_curve"] else None,
+        shares=shares,
+        earnings_unknown=row["status"] != "stopped"
+        and policy.avoid_earnings
+        and _next_earnings(policy.symbol) is None,
+    )
+
+
+def _next_earnings(symbol: str) -> datetime | None:
+    """The next earnings release, or None also while Yahoo does not answer, so the list still
+    shows."""
+
+    try:
+        return next_earnings(symbol)
+    except Exception:
+        logger.exception("Reading %s's next earnings date failed", symbol)
+        return None
 
 
 def get_deployment(pool: DatabasePool, deployment_id: int) -> Deployment | None:
@@ -155,206 +242,217 @@ def get_deployment(pool: DatabasePool, deployment_id: int) -> Deployment | None:
         row = connection.execute(
             f"SELECT {_COLUMNS} FROM deployments d WHERE d.id = %s", (deployment_id,)
         ).fetchone()
-    return Deployment(**row) if row else None
+    return _deployment(row) if row else None
+
+
+def active_deployments(pool: DatabasePool, broker: accounts.BrokerName) -> list[Deployment]:
+    with pool.connection() as connection:
+        rows = connection.execute(
+            f"""SELECT * FROM (SELECT {_COLUMNS} FROM deployments d WHERE d.status = 'active') active
+                WHERE broker = %s ORDER BY id""",
+            (broker,),
+        )
+        return [_deployment(row) for row in rows]
+
+
+async def minute_deployments(pool: AsyncDatabasePool) -> list[Deployment]:
+    """The active deployments that trade on minute bars."""
+
+    async with pool.connection() as connection:
+        rows = await connection.execute(
+            f"""SELECT {_COLUMNS} FROM deployments d
+                WHERE d.status = 'active' AND d.policy->>'bar_interval' = '1m' ORDER BY d.id"""
+        )
+        return [_deployment(row) async for row in rows]
+
+
+def _deployment(row: dict) -> Deployment:
+    return Deployment(**row | {"policy": Policy.model_validate(row["policy"])})
 
 
 def list_runs(pool: DatabasePool, deployment_id: int) -> list[Run]:
     with pool.connection() as connection:
         rows = connection.execute(
             """
-            SELECT session, signal, tranches, target_shares, held_shares::float8, order_id, note,
-                ran_at
-            FROM deployment_runs WHERE deployment_id = %s ORDER BY session DESC
+            SELECT r.session, r.equity::float8, r.replay_equity::float8, r.note,
+                r.target_shares, r.held_shares::float8,
+                o.status AS order_status, r.open_price::float8,
+                o.avg_fill_price::float8 AS fill_price, placed.filled_orders, placed.missed_orders
+            FROM deployment_runs r LEFT JOIN orders o ON o.id = r.order_id
+            CROSS JOIN LATERAL (
+                SELECT count(*) FILTER (WHERE filled_quantity > 0) AS filled_orders,
+                    count(*) FILTER (
+                        WHERE status IN ('cancelled', 'rejected') AND filled_quantity = 0
+                    ) AS missed_orders
+                FROM orders
+                WHERE deployment_id = r.deployment_id
+                    AND (created_at AT TIME ZONE 'America/New_York')::date = r.session
+            ) placed
+            WHERE r.deployment_id = %s ORDER BY r.session DESC
             """,
             (deployment_id,),
-        ).fetchall()
-    return [Run(**row) for row in rows]
-
-
-def set_status(pool: DatabasePool, deployment_id: int, status: Status) -> None:
-    with pool.connection() as connection:
-        connection.execute(
-            "UPDATE deployments SET status = %s WHERE id = %s", (status, deployment_id)
         )
+        return [Run(**row) for row in rows]
+
+
+def set_status(pool: DatabasePool, deployment_id: int, status: Status, was: Status) -> bool:
+    with pool.connection() as connection:
+        return _move(connection, deployment_id, status, (was,))
+
+
+def _move(
+    connection: DatabaseConnection, deployment_id: int, status: Status, was: tuple[Status, ...]
+) -> bool:
+    moved = connection.execute(
+        "UPDATE deployments SET status = %s WHERE id = %s AND status = ANY(%s)",
+        (status, deployment_id, list(was)),
+    )
+    return moved.rowcount == 1
 
 
 def stop(
-    pool: DatabasePool, producer: Producer, deployment: Deployment, *, close_position: bool
-) -> orders.Order | None:
-    """Stop the deployment for good, selling the shares its fills hold if asked."""
-
-    set_status(pool, deployment.id, "stopped")
-    held = _held_shares(pool, deployment.id)
-    if not close_position or held <= 0:
-        return None
-    return _place(pool, producer, deployment, "sell", held, uuid4())
-
-
-def run_all(
-    pool: DatabasePool, producer: Producer, provider: MarketDataProvider, session: date
-) -> None:
-    """Run every active deployment for this session, if the market opens that day."""
-
-    if not _CALENDAR.is_session(session):
-        return
-    with pool.connection() as connection:
-        rows = connection.execute(
-            f"SELECT {_COLUMNS} FROM deployments d WHERE d.status = 'active' ORDER BY d.id"
-        ).fetchall()
-    for row in rows:
-        deployment = Deployment(**row)
-        try:
-            run(pool, producer, provider, deployment, session)
-        except Exception:
-            # One deployment's failure, such as a missing download, must not stop the others.
-            logger.exception("Running deployment %s failed", deployment.id)
-
-
-def run(
     pool: DatabasePool,
     producer: Producer,
-    provider: MarketDataProvider,
+    redis: Redis,
     deployment: Deployment,
-    session: date,
+    *,
+    close_positions: bool,
 ) -> None:
-    """Act on the latest completed bar's signal once for this session."""
+    """Cancel the deployment's orders, then stop it and close its position if asked to.
 
-    held = _held_shares(pool, deployment.id)
-    latest = latest_completed_us_market_session()
-    config = build_strategy_config(deployment.strategy_name, deployment.parameters)
-    # Calendar days that comfortably hold the strategy's warm-up in trading days.
-    start = latest - timedelta(days=2 * required_warmup_bars(config) + 30)
-    bars = provider.get_daily_bars(deployment.symbol, start, latest).bars
-    if bars.index[-1].date() != latest:
-        _record(
-            pool,
-            deployment,
-            session,
-            tranches=deployment.tranches,
-            held=held,
-            note=f"No daily bar for {latest} yet",
+    What refuses the second step leaves the deployment paused.
+    """
+
+    def working(connection: DatabaseConnection) -> list[orders.Order]:
+        account = orders.working_orders(connection, deployment.broker_account_id)
+        return [order for order in account if order.deployment_id == deployment.id]
+
+    with pool.connection() as connection, connection.transaction():
+        if not _move(connection, deployment.id, "paused", ("active", "paused")):
+            raise Refused(HTTPStatus.CONFLICT, notice("deployment_stopped"))
+        cancelling = working(connection)
+    # No row stays locked during the wait, since the broker records the cancellations.
+    _cancel(pool, producer, cancelling)
+    with pool.connection() as connection, connection.transaction():
+        # From here on no other request or bar can order for the deployment.
+        if not _move(connection, deployment.id, "stopped", ("paused",)):
+            raise Refused(HTTPStatus.CONFLICT, notice("deployment_changed"))
+        if working(connection):
+            raise Refused(HTTPStatus.CONFLICT, notice("deployment_orders_working"))
+        shares = read_book(connection, deployment.id, deployment.capital).shares
+        if not close_positions or not shares:
+            return
+        if deployment.broker == "futu" and us_session(datetime.now(UTC)) != "regular":
+            raise Refused(HTTPStatus.CONFLICT, notice("futu_hours"))
+        if not accounts.connection_status(redis, deployment.broker_account_id).connected:
+            code = "futu_unavailable" if deployment.broker == "futu" else "gateway_not_connected"
+            raise Refused(HTTPStatus.CONFLICT, notice(code))
+        request = order_request(deployment, -shares, "close", "market")
+        row = connection.execute(
+            orders.INSERT_ORDER, request.insert_params(deployment.user_id, deployment.id)
+        ).fetchone()
+        closing = orders.Order(**row)
+    messaging.send_commands(producer, [closing], "place")
+
+
+def _cancel(pool: DatabasePool, producer: Producer, working: list[orders.Order]) -> bool:
+    """Cancel these orders, and return whether the broker confirmed that all of them ended."""
+
+    deadline = monotonic() + _CANCEL_WAIT_SECONDS
+    messaging.send_commands(producer, working, "cancel")
+    ids = [order.id for order in working]
+    while orders.still_working(pool, ids):
+        if monotonic() >= deadline:
+            return False
+        sleep(_POLL_SECONDS)
+    return True
+
+
+def pause_all(pool: DatabasePool, producer: Producer, user_id: int) -> None:
+    """Pause every active deployment and cancel the orders they have working."""
+
+    with pool.connection() as connection, connection.transaction():
+        connection.execute(
+            "UPDATE deployments SET status = 'paused' WHERE user_id = %s AND status = 'active'",
+            (user_id,),
         )
-        return
-    signal = int(generate_trade_signals(bars["close"], config).iloc[-1])
-    tranches = min(deployment.position_tranches, max(0, deployment.tranches + signal))
-    price = float(bars["close"].iloc[-1])
-    target = floor(deployment.capital * tranches / deployment.position_tranches / price)
-    change = target - held
-    order, note = None, None
-    if change > 0 and change * price > _available_funds(pool, deployment.user_id):
-        note = "Not enough available funds"
-    elif change:
-        key = uuid5(NAMESPACE_URL, f"tragent:deployment:{deployment.id}:{session}")
-        order = _place(
-            pool, producer, deployment, "buy" if change > 0 else "sell", abs(change), key
+        working = orders.deployed_orders(connection, user_id)
+    messaging.send_commands(producer, working, "cancel")
+
+
+def wind_down(pool: DatabasePool, producer: Producer, account_id: int) -> bool:
+    """Stop all trading on an account, and return whether every order on it ended."""
+
+    with pool.connection() as connection:
+        connection.execute(
+            """UPDATE deployments SET status = 'stopped'
+               WHERE broker_account_id = %s AND status <> 'stopped'""",
+            (account_id,),
         )
-    _record(
-        pool,
-        deployment,
-        session,
-        signal=signal,
-        tranches=tranches,
-        target=target,
-        held=held,
-        order_id=order.id if order else None,
-        note=note,
-    )
+        working = orders.working_orders(connection, account_id)
+    return _cancel(pool, producer, working)
 
 
-def next_run(now: datetime) -> datetime:
+def abandon_working_orders(pool: DatabasePool, producer: Producer, account_id: int) -> None:
+    """End the orders still open after unlinking, since no Gateway will report on them again."""
+
+    for order in orders.abandon(pool, account_id, notice("gateway_not_connected")):
+        messaging.publish_event(producer, order)
+
+
+def buy_limit(pool: DatabasePool, user_id: int) -> float | None:
+    with pool.connection() as connection:
+        row = connection.execute(
+            "SELECT daily_buy_limit::float8 FROM users WHERE id = %s", (user_id,)
+        ).fetchone()
+    return row["daily_buy_limit"]
+
+
+def set_buy_limit(pool: DatabasePool, user_id: int, limit: float | None) -> None:
+    with pool.connection() as connection:
+        connection.execute("UPDATE users SET daily_buy_limit = %s WHERE id = %s", (limit, user_id))
+
+
+# What a user's deployments bought in a session, at the closes they sized on.
+BOUGHT = """
+    SELECT coalesce(sum(r.bought), 0)::float8 AS bought
+    FROM deployment_runs r JOIN deployments d ON d.id = r.deployment_id
+    WHERE d.user_id = %(user_id)s AND r.session = %(session)s
+"""
+
+
+def bought(pool: DatabasePool, user_id: int, session: date) -> float:
+    with pool.connection() as connection:
+        row = connection.execute(BOUGHT, {"user_id": user_id, "session": session}).fetchone()
+    return row["bought"]
+
+
+def next_run(now: datetime, run_time: tuple[int, int] = RUN_TIME) -> datetime:
     """The next morning run at or after ``now``."""
 
     local = now.astimezone(EASTERN)
     day = local.date()
-    if local.time() > time(*RUN_TIME):
+    if local.time() > time(*run_time):
         day += timedelta(days=1)
-    session = _CALENDAR.date_to_session(day, direction="next")
-    return datetime(session.year, session.month, session.day, *RUN_TIME, tzinfo=EASTERN)
+    session = XNYS.date_to_session(day, direction="next")
+    return datetime(session.year, session.month, session.day, *run_time, tzinfo=EASTERN)
 
 
-def _place(
-    pool: DatabasePool,
-    producer: Producer,
+def order_request(
     deployment: Deployment,
-    side: Literal["buy", "sell"],
-    quantity: float,
-    key: UUID,
-) -> orders.Order:
-    request = orders.OrderRequest(
-        client_order_id=key,
-        symbol=deployment.symbol,
-        side=side,
-        order_type="market",
-        quantity=int(quantity),
+    change: float,
+    purpose: str,
+    order_type: orders.OrderType,
+    limit_price: float | None = None,
+) -> orders.OrderRequest:
+    """An order changing the deployment's shares, whose key is the same for the same purpose."""
+
+    return orders.OrderRequest(
+        client_order_id=uuid5(NAMESPACE_URL, f"tragent:deployment:{deployment.id}:{purpose}"),
+        broker_account_id=deployment.broker_account_id,
+        symbol=deployment.policy.symbol,
+        side="buy" if change > 0 else "sell",
+        order_type=order_type,
+        quantity=int(abs(change)),
+        limit_price=None if limit_price is None else round(limit_price, 2),
     )
-    order, created = orders.create_order(pool, deployment.user_id, request, deployment.id)
-    if created:
-        messaging.send_command(producer, order, "place")
-    return order
-
-
-def _record(
-    pool: DatabasePool,
-    deployment: Deployment,
-    session: date,
-    *,
-    tranches: int,
-    held: float,
-    signal: int | None = None,
-    target: int | None = None,
-    order_id: int | None = None,
-    note: str | None = None,
-) -> None:
-    """Save the session's run and the tranches it moved to, unless the session already ran."""
-
-    with pool.connection() as connection, connection.transaction():
-        inserted = connection.execute(
-            """
-            INSERT INTO deployment_runs (
-                deployment_id, session, signal, tranches, target_shares, held_shares, order_id,
-                note
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (deployment_id, session) DO NOTHING
-            RETURNING session
-            """,
-            (deployment.id, session, signal, tranches, target, held, order_id, note),
-        ).fetchone()
-        if inserted is not None:
-            connection.execute(
-                "UPDATE deployments SET tranches = %s WHERE id = %s", (tranches, deployment.id)
-            )
-
-
-def _held_shares(pool: DatabasePool, deployment_id: int) -> float:
-    with pool.connection() as connection:
-        row = connection.execute(
-            f"SELECT fills.held_shares FROM deployments d {_FILLS} WHERE d.id = %s",
-            (deployment_id,),
-        ).fetchone()
-    return row["held_shares"]
-
-
-def _available_funds(pool: DatabasePool, user_id: int) -> float:
-    overview = store.account_overview(pool, user_id)
-    if overview is None or overview.snapshot is None:
-        return 0
-    return overview.snapshot.balances.available_funds or 0
-
-
-__all__ = [
-    "EASTERN",
-    "RUN_TIME",
-    "Deployment",
-    "DeploymentView",
-    "NotDeployableError",
-    "Run",
-    "deploy",
-    "get_deployment",
-    "list_deployments",
-    "list_runs",
-    "next_run",
-    "run",
-    "run_all",
-    "set_status",
-    "stop",
-]

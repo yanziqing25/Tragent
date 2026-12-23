@@ -1,381 +1,297 @@
-"""Deterministic next-open backtesting for the supported long-only strategies."""
+"""Deterministic next-open backtesting: target weights in, a cash ledger out."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, replace
-from math import floor, sqrt
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from itertools import pairwise
 
 import numpy as np
 import pandas as pd
 
+from tragent.quant.metrics import TRADING_DAYS_PER_YEAR, analyze_drawdown, return_statistics
 from tragent.quant.models import (
-    TRADE_DISPLAY_INITIAL_CAPITAL,
     AlignedMarketData,
     BacktestCosts,
-    DrawdownAnalysis,
-    FinalEvaluation,
-    MarketData,
+    BarInterval,
+    Direction,
     PerformanceMetrics,
     SegmentBacktestResult,
     SegmentName,
     StrategyConfig,
     TradeEvent,
-    TrainingEvaluation,
-    strategy_name,
 )
-from tragent.quant.strategies import strategy_targets
+from tragent.quant.sessions import bar_sessions, is_minute
+from tragent.quant.strategies import target_weights
 
-TRADING_DAYS_PER_YEAR = 252
-TRAIN_FRACTION = 0.70
-_DEFAULT_COSTS = BacktestCosts()
-
-
-def run_training_evaluation(
-    data: AlignedMarketData,
-    config: StrategyConfig,
-    *,
-    costs: BacktestCosts = _DEFAULT_COSTS,
-    position_tranches: int = 5,
-) -> TrainingEvaluation:
-    """Evaluate one frozen strategy using only the chronological training prefix."""
-    split_index = _split_index(data)
-    targets = _targets(data, config, position_tranches, stop=split_index)
-    index = data.asset.bars.index
-    return TrainingEvaluation(
-        symbol=data.asset.symbol,
-        benchmark_symbol=None if data.benchmark is None else data.benchmark.symbol,
-        bar_interval=data.bar_interval,
-        strategy_name=strategy_name(config),
-        config=config,
-        costs=costs,
-        data_start=pd.Timestamp(index[0]),
-        data_end=pd.Timestamp(index[-1]),
-        split_index=split_index,
-        split_date=pd.Timestamp(index[split_index]),
-        training=_run_segment(
-            data, targets, "training", costs=costs, position_tranches=position_tranches
-        ),
-        asset_quality=data.asset.quality,
-        benchmark_quality=None if data.benchmark is None else data.benchmark.quality,
-        warnings=data.warnings,
-    )
+# A study tests in rounds: each round locks one strategy on the bars before its window, which then
+# joins the next round's training. A daily study has three; a minute study, whose few sessions
+# leave a test window nothing to spare, tests once.
+DAILY_ROUNDS = 3
+# Every ledger starts from this cash, so its trades show realistic share counts; its equity is
+# reported per unit of it.
+_INITIAL_CASH = 10_000.0
 
 
-def run_final_evaluation(
-    data: AlignedMarketData,
-    config: StrategyConfig,
-    *,
-    costs: BacktestCosts = _DEFAULT_COSTS,
-    position_tranches: int = 5,
-) -> FinalEvaluation:
-    """Evaluate the test suffix after parameters have been frozen."""
-    training = run_training_evaluation(
-        data, config, costs=costs, position_tranches=position_tranches
-    )
-    test = _run_segment(
-        data,
-        _targets(data, config, position_tranches),
-        "test",
-        start=training.split_index,
-        costs=costs,
-        position_tranches=position_tranches,
-    )
-    return FinalEvaluation(
-        **{item.name: getattr(training, item.name) for item in fields(TrainingEvaluation)},
-        test=test,
-    )
+def study_rounds(bar_interval: BarInterval) -> int:
+    return DAILY_ROUNDS if bar_interval == "1d" else 1
 
 
-def training_asset(data: AlignedMarketData) -> MarketData:
-    """The asset's chronological training prefix, the only bars visible before the lock."""
-    split_index = _split_index(data)
-    asset = data.asset
-    return replace(
-        asset,
-        bars=asset.bars.iloc[:split_index],
-        session_labels=asset.session_labels[:split_index],
-    )
+def round_bounds(data: AlignedMarketData) -> tuple[int, ...]:
+    """The first bar of each round's test window, then the end of the bars.
 
-
-def _split_index(data: AlignedMarketData) -> int:
-    """Daily data trains on its first 70% of bars, minute data on its training sessions."""
-    if data.bar_interval == "1m":
-        first_test_session = tuple(dict.fromkeys(data.session_labels))[data.training_sessions]
-        return data.session_labels.index(first_test_session)
+    A daily study first trains on two fifths of its bars and each round tests the next fifth; a
+    minute study trains on its training sessions and tests on its test sessions.
+    """
     rows = len(data.asset.bars)
-    split_index = floor(rows * TRAIN_FRACTION)
-    if split_index < 2 or rows - split_index < 2:
-        raise ValueError("aligned data must contain at least two training and two test bars")
-    return split_index
+    if data.training_sessions is not None:
+        sessions = bar_sessions(data.asset.bars)
+        first_test_session = sessions.unique()[data.training_sessions]
+        starts = (int(sessions.searchsorted(first_test_session)),)
+    else:
+        starts = tuple(rows * (2 + k) // 5 for k in range(DAILY_ROUNDS))
+    bounds = (*starts, rows)
+    if starts[0] < 2 or any(stop - start < 2 for start, stop in pairwise(bounds)):
+        raise ValueError("a study needs at least two bars before and in each round")
+    return bounds
 
 
-def _targets(
+def run_training(
     data: AlignedMarketData,
     config: StrategyConfig,
-    position_tranches: int,
     *,
-    stop: int | None = None,
-) -> pd.Series:
-    """Completed-bar targets computed only from the bars before ``stop``."""
-    labels = data.session_labels[:stop] if data.bar_interval == "1m" else None
-    return strategy_targets(data.asset.bars.iloc[:stop], config, position_tranches, labels)
+    round: int,
+    costs: BacktestCosts,
+    direction: Direction,
+) -> SegmentBacktestResult:
+    """One strategy on the bars before the round's test window."""
+    split_index = round_bounds(data)[round - 1]
+    executed = _executed(data, config, direction, 0, split_index)
+    return _run_segment(data, executed, "training", start=0, costs=costs)
 
 
-def analyze_drawdown(equity_curve: pd.Series) -> DrawdownAnalysis:
-    """Describe the maximum drawdown episode using an initial 1.0 high-water mark."""
-    equity = equity_curve
-    high_water = equity.cummax().clip(lower=1.0)
-    drawdown = equity / high_water - 1.0
-    trough_position = int(np.argmin(drawdown.to_numpy(dtype=float)))
-    max_drawdown = float(drawdown.iloc[trough_position])
-    first_date = pd.Timestamp(equity.index[0])
+def run_window_test(
+    data: AlignedMarketData,
+    config: StrategyConfig,
+    *,
+    round: int,
+    costs: BacktestCosts,
+    direction: Direction,
+) -> SegmentBacktestResult:
+    """One frozen strategy on the round's test window."""
+    start, stop = round_bounds(data)[round - 1 : round + 1]
+    executed = _executed(data, config, direction, start, stop)
+    return _run_segment(data, executed, "test", start=start, costs=costs)
 
-    if max_drawdown == 0.0:
-        return DrawdownAnalysis(
-            max_drawdown=0.0,
-            peak_date=first_date,
-            trough_date=first_date,
-            recovery_date=first_date,
-            underwater_bars=0,
-        )
 
-    peak_value = float(high_water.iloc[trough_position])
-    prefix = equity.iloc[: trough_position + 1].to_numpy(dtype=float)
-    peak_candidates = np.flatnonzero(prefix == peak_value)
-    peak_position = int(peak_candidates[-1]) if len(peak_candidates) else 0
-
-    recovery_position: int | None = None
-    for position in range(trough_position + 1, len(equity)):
-        if float(equity.iloc[position]) >= peak_value:
-            recovery_position = position
-            break
-
-    if recovery_position is None:
-        recovery_date = None
-        underwater_bars = len(equity) - 1 - peak_position
-    else:
-        recovery_date = pd.Timestamp(equity.index[recovery_position])
-        underwater_bars = recovery_position - peak_position
-
-    return DrawdownAnalysis(
-        max_drawdown=max_drawdown,
-        peak_date=pd.Timestamp(equity.index[peak_position]),
-        trough_date=pd.Timestamp(equity.index[trough_position]),
-        recovery_date=recovery_date,
-        underwater_bars=underwater_bars,
+def run_walk_forward(
+    data: AlignedMarketData,
+    configs: Sequence[StrategyConfig],
+    *,
+    costs: BacktestCosts,
+    direction: Direction,
+) -> SegmentBacktestResult:
+    """Each round's locked strategy trading its round's window, in one account across them all."""
+    bounds = round_bounds(data)
+    executed = pd.concat(
+        _executed(data, config, direction, start, stop)
+        for config, (start, stop) in zip(configs, pairwise(bounds), strict=True)
     )
+    return _run_segment(data, executed, "walk_forward", start=bounds[0], costs=costs)
+
+
+def training_bars(data: AlignedMarketData, round: int) -> pd.DataFrame:
+    """The asset's bars before the round's test window, the only bars it may study."""
+    return data.asset.bars.iloc[: round_bounds(data)[round - 1]]
+
+
+def _executed(
+    data: AlignedMarketData, config: StrategyConfig, direction: Direction, start: int, stop: int
+) -> pd.Series:
+    """The weight each bar of ``start:stop`` fills at its open: the target the bar before set,
+    from the bars before ``stop`` only. A window opens with the position its bars inherit, and the
+    first bar of the data starts from cash."""
+    targets = target_weights(data.asset.bars.iloc[:stop], config, direction)
+    return targets.shift(1, fill_value=0.0).iloc[start:]
 
 
 def _run_segment(
     data: AlignedMarketData,
-    targets: pd.Series,
+    executed: pd.Series,
     segment: SegmentName,
     *,
-    start: int = 0,
+    start: int,
     costs: BacktestCosts,
-    position_tranches: int,
 ) -> SegmentBacktestResult:
-    """Fill the bars ``start:len(targets)`` at each next open, beside buy-and-hold references."""
-    stop = len(targets)
-    prices = data.asset.bars.iloc[start:stop]
-    # Each bar fills the previous bar's target, so a daily test opens with the last
-    # training position; the first bar of a training segment starts from cash.
-    executed = targets.shift(1, fill_value=0).astype("int64").iloc[start:]
-    if data.bar_interval == "1m":
-        labels = np.asarray(data.session_labels[start:stop])
-        new_session = labels[1:] != labels[:-1]
-        session_end = np.r_[new_session, True]
-        # Signals never cross sessions, and every session is flat from its final minute open.
-        executed[np.r_[True, new_session] | session_end] = 0
-        hold = pd.Series(np.where(session_end, 0, 1), index=prices.index, dtype="int64")
+    """Fill the executed weights from bar ``start`` at each open, beside buy-and-hold references."""
+    stop = start + len(executed)
+    asset = data.asset.bars.iloc[start:stop]
+    minute = is_minute(asset)
+    hold = rebalance_targets(pd.Series(1.0, index=asset.index))
+    if data.benchmark is None:
         benchmark = None
     else:
-        hold = pd.Series(1, index=prices.index, dtype="int64")
-        assert data.benchmark is not None
-        benchmark = _account_path(
-            data.benchmark.bars.iloc[start:stop], hold, costs=costs, position_tranches=1
+        benchmark = simulate(
+            data.benchmark.bars.iloc[start:stop], hold, data.benchmark.symbol, costs=costs
         )
-
-    strategy = _account_path(prices, executed, costs=costs, position_tranches=position_tranches)
-    buy_and_hold = _account_path(prices, hold, costs=costs, position_tranches=1)
-    warnings: list[str] = []
-    metrics = _performance_metrics(
-        strategy,
+    strategy = simulate(
+        asset,
+        rebalance_targets(executed),
+        data.asset.symbol,
+        costs=costs,
+        fills_at_close=minute,
+    )
+    buy_and_hold = simulate(asset, hold, data.asset.symbol, costs=costs)
+    metrics = PerformanceMetrics(
+        **asdict(return_statistics(strategy.equity, annualize=not minute)),
+        trade_count=len(strategy.trades),
+        turnover=float(strategy.turnover.sum()),
         asset_buy_and_hold_return=float(buy_and_hold.equity.iloc[-1] - 1.0),
         benchmark_return=None if benchmark is None else float(benchmark.equity.iloc[-1] - 1.0),
-        warnings=warnings,
-        annualize=data.bar_interval == "1d",
     )
     return SegmentBacktestResult(
         segment=segment,
-        bar_returns=strategy.bar_returns,
         equity_curve=strategy.equity,
-        drawdown_curve=strategy.drawdown,
-        positions=strategy.positions,
-        asset_buy_and_hold_bar_returns=buy_and_hold.bar_returns,
+        positions=executed.rename("position"),
         asset_buy_and_hold_equity_curve=buy_and_hold.equity,
-        asset_buy_and_hold_drawdown_curve=buy_and_hold.drawdown,
-        benchmark_bar_returns=None if benchmark is None else benchmark.bar_returns,
         benchmark_equity_curve=None if benchmark is None else benchmark.equity,
-        benchmark_drawdown_curve=None if benchmark is None else benchmark.drawdown,
         metrics=metrics,
         drawdown=analyze_drawdown(strategy.equity),
-        trades=strategy.trades,
-        warnings=tuple(warnings),
         mean_exposure=float(strategy.exposure.mean()),
+        trades=strategy.trades,
     )
 
 
+def rebalance_targets(weights: pd.Series) -> pd.Series:
+    """A weight path as rebalance rows: only the bars where the weight changes."""
+    return weights.where(weights.ne(weights.shift()))
+
+
 @dataclass(frozen=True, slots=True)
-class _AccountPath:
-    bar_returns: pd.Series
+class Ledger:
     equity: pd.Series
-    drawdown: pd.Series
-    positions: pd.Series
     exposure: pd.Series
     turnover: pd.Series
     trades: tuple[TradeEvent, ...]
 
 
-def _account_path(
-    prices: pd.DataFrame,
-    target_tranches: pd.Series,
+def simulate(
+    bars: pd.DataFrame,
+    targets: pd.Series,
+    symbol: str,
     *,
     costs: BacktestCosts,
-    position_tranches: int,
-) -> _AccountPath:
-    """Trade equal cash tranches at each open and mark the account at each close."""
-    initial_cash = TRADE_DISPLAY_INITIAL_CAPITAL
-    tranche_budget = initial_cash / position_tranches
-    cash = initial_cash
+    fills_at_close: bool = False,
+) -> Ledger:
+    """Trade one symbol to target weights of current equity at each open, and mark at each close.
+
+    A target is the weight from that bar's open, negative for a short; a missing one holds the
+    shares, so the weight drifts with the price until the next rebalance. A sale settles before a
+    cover or buy, a buy never spends more than the cash, and trading costs are charged on traded
+    value, in cash. A short held past a session's close pays a 252nd of the annual borrow fee on
+    its value.
+
+    With ``fills_at_close``, a session's first target, which the session before decided on its
+    last bar, fills at that bar's close instead, as a minute deployment trades it after hours.
+    """
+    opens = bars["open"].to_numpy(dtype=float)
+    closes = bars["close"].to_numpy(dtype=float)
+    weights = targets.to_numpy(dtype=float)
+    rate = costs.cost_rate
+    borrow_rate = costs.borrow_bps / 10_000 / TRADING_DAYS_PER_YEAR
+    index = bars.index
+    sessions = bar_sessions(bars)
+    held_overnight = np.append(sessions[1:] != sessions[:-1], True)
+    cash = _INITIAL_CASH
     shares = 0.0
-    cost_basis = 0.0
-    open_tranches = 0
+    # Signed cost basis: what a long cost, or minus what a short raised, net of trading costs.
+    basis = 0.0
     events: list[TradeEvent] = []
-    equity_values: list[float] = []
-    position_values: list[float] = []
-    exposure_values: list[float] = []
-    # Positional arrays: per-bar label lookups dominated the cost of every backtest.
-    opens = prices["open"].to_numpy(dtype=float)
-    closes = prices["close"].to_numpy(dtype=float)
-    targets = target_tranches.to_numpy(dtype=np.int64)
+    equity_values, exposure_values = [], []
 
-    for position, date in enumerate(prices.index):
-        target = int(targets[position])
-        execution_price = float(opens[position])
-        delta = target - open_tranches
-        if delta > 0 and cash > 0:
-            cash_outflow = min(tranche_budget * delta, cash)
-            trading_cost = cash_outflow * costs.cost_rate
-            gross_value = cash_outflow - trading_cost
-            if gross_value > 0:
-                quantity = gross_value / execution_price
-                cash -= cash_outflow
-                shares += quantity
-                cost_basis += cash_outflow
-                open_tranches = target
-                average_cost = cost_basis / shares
-                cash = max(cash, 0.0)
-                events.append(
-                    TradeEvent(
-                        date=pd.Timestamp(date),
-                        action="buy",
-                        price=execution_price,
-                        quantity=quantity,
-                        gross_value=gross_value,
-                        trading_cost=trading_cost,
-                        net_cash=-cash_outflow,
-                        realized_profit=None,
-                        average_cost_after=average_cost,
-                        position_quantity_after=shares,
-                        cash_balance_after=cash,
-                    )
-                )
-        elif delta < 0 and open_tranches > 0 and shares > 0:
-            tranches_to_sell = min(-delta, open_tranches)
-            average_cost = cost_basis / shares
-            quantity = shares * tranches_to_sell / open_tranches
-            gross_value = quantity * execution_price
-            trading_cost = gross_value * costs.cost_rate
-            net_cash = gross_value - trading_cost
-            realized_profit = net_cash - quantity * average_cost
-            cash += net_cash
-            shares -= quantity
-            cost_basis -= quantity * average_cost
-            open_tranches -= tranches_to_sell
-            if open_tranches == 0 or shares <= 1e-12:
-                shares = 0.0
-                cost_basis = 0.0
-                average_cost_after = None
-            else:
-                average_cost_after = cost_basis / shares
-            events.append(
-                TradeEvent(
-                    date=pd.Timestamp(date),
-                    action="sell",
-                    price=execution_price,
-                    quantity=quantity,
-                    gross_value=gross_value,
-                    trading_cost=trading_cost,
-                    net_cash=net_cash,
-                    realized_profit=realized_profit,
-                    average_cost_after=average_cost_after,
-                    position_quantity_after=shares,
-                    cash_balance_after=cash,
-                )
+    def record(date, price, action, quantity, trading_cost, net_cash, realized):
+        nonlocal cash, shares, basis
+        cash += net_cash
+        if abs(shares) <= 1e-12:
+            shares = basis = 0.0
+        events.append(
+            TradeEvent(
+                date=pd.Timestamp(date),
+                symbol=symbol,
+                action=action,
+                price=price,
+                quantity=quantity,
+                trading_cost=trading_cost,
+                net_cash=net_cash,
+                realized_profit=realized,
+                average_cost_after=basis / shares if shares else None,
+                position_quantity_after=shares,
+                cash_balance_after=cash,
             )
+        )
 
-        market_value = shares * float(closes[position])
-        equity_values.append(cash + market_value)
-        exposure_values.append(market_value / (cash + market_value))
-        position_values.append(open_tranches / position_tranches)
+    def rebalance(date, price, weight):
+        nonlocal shares, basis
+        desired = weight * (cash + shares * price) / price
+        if desired < shares:
+            # Sell what is long, then short the rest.
+            sold = min(shares - desired, max(shares, 0.0))
+            if sold > 0:
+                gross_value = sold * price
+                trading_cost = gross_value * rate
+                average_cost = basis / shares
+                shares -= sold
+                basis -= sold * average_cost
+                net_cash = gross_value - trading_cost
+                realized = net_cash - sold * average_cost
+                record(date, price, "sell", sold, trading_cost, net_cash, realized)
+            shorted = shares - desired
+            if shorted > 0:
+                gross_value = shorted * price
+                trading_cost = gross_value * rate
+                shares -= shorted
+                basis -= gross_value - trading_cost
+                net_cash = gross_value - trading_cost
+                record(date, price, "short", shorted, trading_cost, net_cash, None)
+        if desired > shares and shares < 0:
+            covered = min(desired - shares, -shares)
+            gross_value = covered * price
+            trading_cost = gross_value * rate
+            average_cost = basis / shares
+            shares += covered
+            basis += covered * average_cost
+            outflow = gross_value + trading_cost
+            realized = covered * average_cost - outflow
+            record(date, price, "cover", covered, trading_cost, -outflow, realized)
+        if desired > shares:
+            outflow = min((desired - shares) * price, cash)
+            trading_cost = outflow * rate
+            quantity = (outflow - trading_cost) / price
+            shares += quantity
+            basis += outflow
+            record(date, price, "buy", quantity, trading_cost, max(-outflow, -cash), None)
 
-    equity = pd.Series(equity_values, index=prices.index, dtype=float, name="equity") / initial_cash
-    bar_returns = equity.pct_change(fill_method=None).rename("bar_return")
-    bar_returns.iloc[0] = equity.iloc[0] - 1.0
-    high_water = equity.cummax().clip(lower=1.0)
-    drawdown = (equity / high_water - 1.0).rename("drawdown")
-    positions = pd.Series(position_values, index=prices.index, dtype=float, name="position")
-    turnover = positions.diff().fillna(positions.iloc[0]).abs().rename("turnover")
-    return _AccountPath(
-        bar_returns=bar_returns,
+    filled_at_close = False
+    for row, date in enumerate(index):
+        if not filled_at_close and not np.isnan(weights[row]):
+            rebalance(date, opens[row], weights[row])
+        filled_at_close = False
+        close = closes[row]
+        if held_overnight[row]:
+            if fills_at_close and row + 1 < len(index) and not np.isnan(weights[row + 1]):
+                rebalance(date, close, weights[row + 1])
+                filled_at_close = True
+            cash -= borrow_rate * max(-shares, 0.0) * close
+        equity = cash + shares * close
+        equity_values.append(equity)
+        exposure_values.append(abs(shares) * close / equity)
+
+    equity = pd.Series(equity_values, index=index, name="equity") / _INITIAL_CASH
+    held_target = pd.Series(weights, index=index).ffill().fillna(0.0)
+    turnover = held_target.diff().fillna(held_target.iloc[0]).abs()
+    return Ledger(
         equity=equity,
-        drawdown=drawdown,
-        positions=positions,
-        exposure=pd.Series(exposure_values, index=prices.index, name="exposure"),
-        turnover=turnover,
+        exposure=pd.Series(exposure_values, index=index, name="exposure"),
+        turnover=turnover.rename("turnover"),
         trades=tuple(events),
-    )
-
-
-def _performance_metrics(
-    path: _AccountPath,
-    *,
-    asset_buy_and_hold_return: float,
-    benchmark_return: float | None,
-    warnings: list[str],
-    annualize: bool,
-) -> PerformanceMetrics:
-    bar_returns = path.bar_returns
-    ending_equity = float(path.equity.iloc[-1])
-    annualized_return = annualized_volatility = sharpe_ratio = None
-    if annualize:
-        annualized_return = ending_equity ** (TRADING_DAYS_PER_YEAR / len(bar_returns)) - 1.0
-        bar_std = float(bar_returns.std(ddof=1))
-        annualized_volatility = bar_std * sqrt(TRADING_DAYS_PER_YEAR)
-        if bar_std == 0.0:
-            warnings.append("Sharpe ratio is undefined because daily volatility is zero.")
-        else:
-            sharpe_ratio = float(bar_returns.mean()) / bar_std * sqrt(TRADING_DAYS_PER_YEAR)
-
-    return PerformanceMetrics(
-        total_return=ending_equity - 1.0,
-        annualized_return=annualized_return,
-        annualized_volatility=annualized_volatility,
-        sharpe_ratio=sharpe_ratio,
-        max_drawdown=float(path.drawdown.min()),
-        trade_count=len(path.trades),
-        turnover=float(path.turnover.sum()),
-        asset_buy_and_hold_return=asset_buy_and_hold_return,
-        benchmark_return=benchmark_return,
     )

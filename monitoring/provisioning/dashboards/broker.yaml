@@ -1,0 +1,5 @@
+apiVersion: 1
+providers:
+  - name: Tragent
+    options:
+      path: /etc/grafana/dashboards

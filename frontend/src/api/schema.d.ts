@@ -107,6 +107,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/research/unfinished": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Unfinished Tasks */
+        get: operations["list_unfinished_tasks_api_research_unfinished_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/research/{thread_id}": {
         parameters: {
             query?: never;
@@ -178,6 +195,77 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/trading/accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Trading Accounts
+         * @description The accounts Tragent can trade on.
+         */
+        get: operations["trading_accounts_api_trading_accounts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trading/{broker}/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Authorize Broker */
+        post: operations["authorize_broker_api_trading__broker__authorize_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trading/{broker}/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Broker Callback */
+        post: operations["broker_callback_api_trading__broker__callback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trading/{broker}/account": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Choose Account */
+        put: operations["choose_account_api_trading__broker__account_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/trading/account": {
         parameters: {
             query?: never;
@@ -193,8 +281,32 @@ export interface paths {
          */
         put: operations["link_account_api_trading_account_put"];
         post?: never;
-        /** Unlink Account */
+        /**
+         * Unlink Account
+         * @description Stop all trading on the account, then forget its login and remove its Gateway.
+         */
         delete: operations["unlink_account_api_trading_account_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trading/account/reconnect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reconnect Account
+         * @description Rebuild a Gateway without IBKR or its market data now, and return once the broker has
+         *     connected to it.
+         */
+        post: operations["reconnect_account_api_trading_account_reconnect_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -253,9 +365,49 @@ export interface paths {
         put?: never;
         /**
          * Deploy Strategy
-         * @description Deploy the strategy a research task's Critic accepted to the user's paper account.
+         * @description Deploy what a research task's Critic accepted to the paper account.
          */
         post: operations["deploy_strategy_api_trading_deployments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trading/buy-limit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Buy Limit
+         * @description Cap what all the user's deployments buy in a trading day, or clear the cap with null.
+         */
+        put: operations["set_buy_limit_api_trading_buy_limit_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trading/deployments/pause-all": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Pause All Deployments
+         * @description Pause every active deployment and cancel the orders they have working.
+         */
+        post: operations["pause_all_deployments_api_trading_deployments_pause_all_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -324,7 +476,7 @@ export interface paths {
         put?: never;
         /**
          * Stop Deployment
-         * @description Stop the deployment for good; closing its position sells the shares its fills hold.
+         * @description Cancel working orders and optionally close the final position before stopping.
          */
         post: operations["stop_deployment_api_trading_deployments__deployment_id__stop_post"];
         delete?: never;
@@ -388,7 +540,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/trading/exports": {
+    "/api/trading/history/sync": {
         parameters: {
             query?: never;
             header?: never;
@@ -398,10 +550,47 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Export History
-         * @description A CSV of the trade history, downloaded straight from the object store.
+         * Sync History
+         * @description Bring in the last days' trades of the account that Tragent did not place.
          */
-        post: operations["export_history_api_trading_exports_post"];
+        post: operations["sync_history_api_trading_history_sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trading/history.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export History
+         * @description The trade history as a CSV, which the browser saves under its own name.
+         */
+        get: operations["export_history_api_trading_history_csv_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Status */
+        get: operations["get_status_api_status_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -412,16 +601,101 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AccountChoice */
+        AccountChoice: {
+            /** State */
+            state: string;
+            /** Index */
+            index: number;
+        };
         /** AccountView */
         AccountView: {
+            broker: components["schemas"]["BrokerName"];
+            /** Broker Account Id */
+            broker_account_id: number;
             /** Username */
             username: string;
             connection: components["schemas"]["Connection"];
             balances: components["schemas"]["Balances"] | null;
             /** Positions */
             positions: components["schemas"]["Position"][];
+            /** Priced At */
+            priced_at: string | null;
             /** Synced At */
             synced_at: string | null;
+            /** Authorized Until */
+            authorized_until: string | null;
+            activity: components["schemas"]["SchwabActivity"] | null;
+        };
+        /**
+         * Activity
+         * @description One completed Tool call, which the task page words from its Tool and fields.
+         */
+        Activity: {
+            /**
+             * At
+             * Format: date-time
+             */
+            at: string;
+            agent: components["schemas"]["AgentName"];
+            /** Tool Name */
+            tool_name: string;
+            strategy_name: components["schemas"]["StrategyName"] | null;
+            /** Rule Name */
+            rule_name: string | null;
+            expression: components["schemas"]["Expression"] | null;
+            /** Text */
+            text: string | null;
+            /** Identifiers */
+            identifiers: {
+                [key: string]: string;
+            };
+            metrics: components["schemas"]["Metrics"];
+        };
+        /** ActivityRow */
+        ActivityRow: {
+            /**
+             * Time
+             * Format: date-time
+             */
+            time: string;
+            /** Symbol */
+            symbol: string;
+            /**
+             * Side
+             * @enum {string}
+             */
+            side: "buy" | "sell";
+            /** Quantity */
+            quantity: number;
+            /** Price */
+            price: number | null;
+            /** Status */
+            status: ("pending_submit" | "submitted" | "partially_filled" | "filled" | "cancelled" | "rejected") | null;
+        };
+        /** @enum {string} */
+        AgentName: "research" | "critic";
+        /** AuthorizationCode */
+        AuthorizationCode: {
+            /** Code */
+            code: string;
+            /** State */
+            state: string;
+        };
+        /**
+         * BacktestCosts
+         * @description What a strategy pays to trade, and to hold a short.
+         */
+        BacktestCosts: {
+            /** Transaction Cost Bps */
+            transaction_cost_bps: number;
+            /** Slippage Bps */
+            slippage_bps: number;
+            /**
+             * Borrow Bps
+             * @default 50
+             */
+            borrow_bps: number;
         };
         /** Balances */
         Balances: {
@@ -437,11 +711,25 @@ export interface components {
             buying_power: number | null;
             /** Available Funds */
             available_funds: number | null;
+            /** Daily Pnl */
+            daily_pnl: number | null;
         };
+        /** @enum {string} */
+        BarInterval: "1d" | "1m";
         /** Body_upload_statement_api_trading_statements_post */
         Body_upload_statement_api_trading_statements_post: {
             /** File */
             file: string;
+        };
+        /** BrokerChoice */
+        BrokerChoice: {
+            /** Id */
+            id: number;
+            broker: components["schemas"]["BrokerName"];
+            /** Name */
+            name: string;
+            /** Authorized Until */
+            authorized_until: string | null;
         };
         /** BrokerCredentials */
         BrokerCredentials: {
@@ -450,86 +738,85 @@ export interface components {
             /** Password */
             password: string;
         };
-        /**
-         * BudgetUsage
-         * @description Counters copied into the final result.
-         */
-        BudgetUsage: {
-            /**
-             * Agent Steps
-             * @default 0
-             */
-            agent_steps: number;
-            /**
-             * Tool Calls
-             * @default 0
-             */
-            tool_calls: number;
-            /**
-             * Training Backtests
-             * @default 0
-             */
-            training_backtests: number;
+        /** @enum {string} */
+        BrokerName: "ibkr" | "futu" | "schwab";
+        /** BuyLimit */
+        BuyLimit: {
+            /** Limit */
+            limit: number | null;
         };
         /** CheckResult */
         CheckResult: {
             /** Name */
             name: string;
-            status: components["schemas"]["CheckStatus"];
+            /** Ok */
+            ok: boolean;
             /** Duration */
             duration: number;
             /** Detail */
             detail: string;
         };
         /**
-         * CheckStatus
-         * @enum {string}
+         * Choice
+         * @description An account the user can link, as the broker names it.
          */
-        CheckStatus: "PASS" | "FAIL";
+        Choice: {
+            /** Name */
+            name: string | null;
+            /** Number */
+            number: string;
+        };
         ClarificationAnswer: string;
-        /** Connection */
+        /** @description A condition: {"op": ..., "args": [...], "window": n}. */
+        Condition: {
+            [key: string]: unknown;
+        };
+        /**
+         * Connection
+         * @description The connection to an account, last observed by the broker. A connected one has an error
+         *     while it is without IBKR's market data.
+         */
         Connection: {
             /** Connected */
             connected: boolean;
-            /** Error */
-            error: string | null;
+            error: components["schemas"]["Notice"] | null;
         };
         /** @enum {string} */
         ContextSourceType: "official" | "news" | "community";
         /**
-         * CriticBudgetUsage
-         * @description Bounded counters for the current Critic review round.
+         * CriticReview
+         * @description One evidence-grounded Critic verdict.
          */
-        CriticBudgetUsage: {
-            /** Agent Steps */
-            agent_steps: number;
-            /** Tool Calls */
-            tool_calls: number;
-        };
-        /**
-         * CriticReviewReport
-         * @description One bounded Critic Agent review included in the final report.
-         */
-        CriticReviewReport: {
-            /**
-             * Verdict
-             * @enum {string}
-             */
-            verdict: "accept" | "revise" | "reject";
+        CriticReview: {
+            verdict: components["schemas"]["CriticVerdict"];
             /** Summary */
             summary: string;
-            /**
-             * Issues
-             * @default []
-             */
+            /** Issues */
             issues: string[];
             /** Required Revision */
-            required_revision?: string | null;
+            required_revision: string | null;
         };
         /** @enum {string} */
         CriticVerdict: "accept" | "revise" | "reject";
+        /**
+         * DataWarning
+         * @description One caveat about a study's data, which the Web app words.
+         */
+        DataWarning: {
+            /**
+             * Code
+             * @enum {string}
+             */
+            code: "minute_bars_missing" | "alignment_removed" | "same_asset_and_benchmark";
+            /** Symbol */
+            symbol: string;
+            /** Count */
+            count?: number | null;
+        };
         /** DeployRequest */
         DeployRequest: {
+            /** Broker Account Id */
+            broker_account_id: number;
             /**
              * Thread Id
              * Format: uuid4
@@ -546,19 +833,9 @@ export interface components {
             user_id: number;
             /** Thread Id */
             thread_id: string;
-            /** Symbol */
-            symbol: string;
-            strategy_name: components["schemas"]["StrategyName"];
-            /** Parameters */
-            parameters: {
-                [key: string]: number;
-            };
-            /** Position Tranches */
-            position_tranches: number;
+            policy: components["schemas"]["Policy"];
             /** Capital */
             capital: number;
-            /** Tranches */
-            tranches: number;
             /**
              * Status
              * @enum {string}
@@ -569,6 +846,9 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Broker Account Id */
+            broker_account_id: number;
+            broker: components["schemas"]["BrokerName"];
         };
         /** DeploymentList */
         DeploymentList: {
@@ -577,8 +857,19 @@ export interface components {
              * Format: date-time
              */
             next_run_at: string;
+            /**
+             * Futu Run At
+             * Format: date-time
+             */
+            futu_run_at: string;
             /** Deployments */
             deployments: components["schemas"]["DeploymentView"][];
+            /** Daily Buy Limit */
+            daily_buy_limit: number | null;
+            /** Bought Today */
+            bought_today: number;
+            /** Working Orders */
+            working_orders: number;
         };
         /** DeploymentView */
         DeploymentView: {
@@ -588,19 +879,9 @@ export interface components {
             user_id: number;
             /** Thread Id */
             thread_id: string;
-            /** Symbol */
-            symbol: string;
-            strategy_name: components["schemas"]["StrategyName"];
-            /** Parameters */
-            parameters: {
-                [key: string]: number;
-            };
-            /** Position Tranches */
-            position_tranches: number;
+            policy: components["schemas"]["Policy"];
             /** Capital */
             capital: number;
-            /** Tranches */
-            tranches: number;
             /**
              * Status
              * @enum {string}
@@ -611,15 +892,35 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
-            /** Held Shares */
-            held_shares: number;
-            /** Pnl */
-            pnl: number | null;
+            /** Broker Account Id */
+            broker_account_id: number;
+            broker: components["schemas"]["BrokerName"];
+            /** Equity */
+            equity: number | null;
+            /** Replay Equity */
+            replay_equity: number | null;
+            /** Equity Curve */
+            equity_curve: number[];
+            /** Replay Curve */
+            replay_curve: number[];
+            /** Shares */
+            shares: number;
+            /** Last Session */
+            last_session: string | null;
+            last_note: components["schemas"]["Notice"] | null;
+            missed_order: components["schemas"]["MissedOrder"] | null;
+            /** Earnings Unknown */
+            earnings_unknown: boolean;
         };
+        /** @enum {string} */
+        Direction: "long" | "short" | "both";
         /** DownloadLink */
         DownloadLink: {
             /** Url */
             url: string;
+        };
+        Expression: string | number | {
+            [key: string]: unknown;
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -637,7 +938,7 @@ export interface components {
              * Source
              * @enum {string}
              */
-            source: "platform" | "statement";
+            source: "platform" | "ibkr" | "statement";
             /** Symbol */
             symbol: string;
             /**
@@ -651,7 +952,18 @@ export interface components {
             price: number;
             /** Commission */
             commission: number | null;
+            /** Realized */
+            realized: number | null;
         };
+        /**
+         * IntradayRsiConfig
+         * @description Fixed RSI(14,30,70) daily-reset policies that hold the full position or nothing.
+         */
+        IntradayRsiConfig: {
+            policy: components["schemas"]["IntradayRsiName"];
+        };
+        /** @enum {string} */
+        IntradayRsiName: "intraday_rsi" | "rsi_price_exit" | "rsi_vwap_exit";
         /** LoginRequest */
         LoginRequest: {
             /** Username */
@@ -661,7 +973,7 @@ export interface components {
         };
         /**
          * MarketContextEvidence
-         * @description One bounded external source excerpt returned by the context Tool.
+         * @description One external source excerpt returned by the context Tool.
          */
         MarketContextEvidence: {
             /** Id */
@@ -676,7 +988,36 @@ export interface components {
             /** Published At */
             published_at: string;
             /** Url */
-            url: string;
+            url: string | null;
+        };
+        Metrics: {
+            [key: string]: number | null;
+        };
+        /**
+         * MissedOrder
+         * @description The latest run's order, which ended without a fill.
+         */
+        MissedOrder: {
+            /**
+             * Side
+             * @enum {string}
+             */
+            side: "buy" | "sell";
+            /** Quantity */
+            quantity: number;
+            error: components["schemas"]["Notice"] | null;
+        };
+        /**
+         * Notice
+         * @description One sentence for the user, as a stable code and the facts it names.
+         */
+        Notice: {
+            /** Code */
+            code: string;
+            /** Params */
+            params: {
+                [key: string]: string | number;
+            };
         };
         /** Order */
         Order: {
@@ -684,6 +1025,8 @@ export interface components {
             id: number;
             /** User Id */
             user_id: number;
+            /** Broker Account Id */
+            broker_account_id: number;
             /**
              * Client Order Id
              * Format: uuid
@@ -700,7 +1043,7 @@ export interface components {
              * Order Type
              * @enum {string}
              */
-            order_type: "market" | "limit";
+            order_type: "market" | "limit" | "moo";
             /** Quantity */
             quantity: number;
             /** Limit Price */
@@ -714,10 +1057,9 @@ export interface components {
             filled_quantity: number;
             /** Avg Fill Price */
             avg_fill_price: number | null;
-            /** Ib Order Id */
-            ib_order_id: number | null;
-            /** Error */
-            error: string | null;
+            /** Broker Order Id */
+            broker_order_id: string | null;
+            error: components["schemas"]["Notice"] | null;
             /** Deployment Id */
             deployment_id: number | null;
             /**
@@ -738,6 +1080,8 @@ export interface components {
              * Format: uuid
              */
             client_order_id: string;
+            /** Broker Account Id */
+            broker_account_id: number;
             /** Symbol */
             symbol: string;
             /**
@@ -749,7 +1093,7 @@ export interface components {
              * Order Type
              * @enum {string}
              */
-            order_type: "market" | "limit";
+            order_type: "market" | "limit" | "moo";
             /** Quantity */
             quantity: number;
             /** Limit Price */
@@ -779,6 +1123,22 @@ export interface components {
             /** Benchmark Return */
             benchmark_return: number | null;
         };
+        /**
+         * Policy
+         * @description The strategy a deployment froze from its research.
+         */
+        Policy: {
+            costs: components["schemas"]["BacktestCosts"];
+            /** Symbol */
+            symbol: string;
+            strategy: components["schemas"]["StrategyConfig"];
+            direction: components["schemas"]["Direction"];
+            bar_interval: components["schemas"]["BarInterval"];
+            /** Avoid Earnings */
+            avoid_earnings: boolean;
+            /** Avoid Fed Decisions */
+            avoid_fed_decisions: boolean;
+        };
         /** Position */
         Position: {
             /** Symbol */
@@ -786,7 +1146,7 @@ export interface components {
             /** Quantity */
             quantity: number;
             /** Average Cost */
-            average_cost: number;
+            average_cost: number | null;
             /** Market Price */
             market_price: number | null;
             /** Market Value */
@@ -802,169 +1162,203 @@ export interface components {
             /** Id */
             id: string;
             strategy_name: components["schemas"]["StrategyName"];
-            /** Parameters */
-            parameters: {
-                [key: string]: number;
-            };
-            /** Transaction Cost Bps */
-            transaction_cost_bps: number;
-            /** Slippage Bps */
-            slippage_bps: number;
+            rule: components["schemas"]["RuleConfig"] | null;
+            /** Hypothesis */
+            hypothesis: string | null;
             /** Segments */
             segments: components["schemas"]["ReportCandidateSegment"][];
         };
         /**
          * ReportCandidateSegment
-         * @description One candidate's quantitative evidence for a train or test segment.
+         * @description One candidate's result on the training bars or the last round's test window.
          */
         ReportCandidateSegment: {
-            /**
-             * Segment
-             * @enum {string}
-             */
-            segment: "training" | "test";
+            segment: components["schemas"]["SegmentName"];
             /** Equity */
             equity: number[];
-            /** Drawdown */
-            drawdown: number[];
             metrics: components["schemas"]["PerformanceMetrics"];
             /** Trades */
-            trades: components["schemas"]["ReportTradeRow"][];
+            trades: components["schemas"]["TradeEvent"][];
             /** Mean Exposure */
             mean_exposure: number;
         };
         /**
+         * ReportLockReview
+         * @description The Critic's verdict on a candidate proposed for its round's test.
+         */
+        ReportLockReview: {
+            /** Round */
+            round: number;
+            review: components["schemas"]["CriticReview"];
+        };
+        /**
          * ReportReferenceSegment
-         * @description Shared market references for one report segment.
+         * @description Holding the asset, and its benchmark, over one segment.
          */
         ReportReferenceSegment: {
-            /**
-             * Segment
-             * @enum {string}
-             */
-            segment: "training" | "test";
+            segment: components["schemas"]["SegmentName"];
             /** Timestamps */
             timestamps: string[];
             /** Asset Equity */
             asset_equity: number[];
-            /** Asset Drawdown */
-            asset_drawdown: number[];
             /** Benchmark Equity */
             benchmark_equity: number[] | null;
-            /** Benchmark Drawdown */
-            benchmark_drawdown: number[] | null;
         };
         /**
-         * ReportTradeRow
-         * @description One deterministic transaction in a report candidate segment.
+         * ReportRound
+         * @description One round's locked candidate and its result on the round's test window.
          */
-        ReportTradeRow: {
-            /** Date */
-            date: string;
+        ReportRound: {
+            /** Round */
+            round: number;
+            /** Candidate Id */
+            candidate_id: string;
             /**
-             * Action
-             * @enum {string}
+             * Start
+             * Format: date-time
              */
-            action: "buy" | "sell";
-            /** Price */
-            price: number;
-            /** Quantity */
-            quantity: number;
-            /** Gross Value */
-            gross_value: number;
-            /** Trading Cost */
-            trading_cost: number;
-            /** Net Cash */
-            net_cash: number;
-            /** Realized Profit */
-            realized_profit: number | null;
-            /** Average Cost After */
-            average_cost_after: number | null;
-            /** Position Quantity After */
-            position_quantity_after: number;
-            /** Cash Balance After */
-            cash_balance_after: number;
+            start: string;
+            /**
+             * End
+             * Format: date-time
+             */
+            end: string;
+            metrics: components["schemas"]["PerformanceMetrics"];
+        };
+        /**
+         * ReportWalkForward
+         * @description Each round's locked candidate trading its window, in one account across them all.
+         */
+        ReportWalkForward: {
+            /** Rounds */
+            rounds: components["schemas"]["ReportRound"][];
+            reference: components["schemas"]["ReportReferenceSegment"];
+            /** Equity */
+            equity: number[];
+            metrics: components["schemas"]["PerformanceMetrics"];
+            /** Trades */
+            trades: components["schemas"]["TradeEvent"][];
+            /** Mean Exposure */
+            mean_exposure: number;
         };
         /** @enum {string} */
         RequestIssue: "ambiguous_fields" | "unsupported_request" | "unrelated_request";
         /**
          * ResearchGoalView
-         * @description Stable public goal shape shared by draft and confirmed tasks.
+         * @description The goal a task shows: its draft while it is being confirmed, then the confirmed goal.
          */
         ResearchGoalView: {
+            /**
+             * Symbol
+             * @description The ticker of the stock or ETF.
+             */
+            symbol: string | null;
+            bar_interval: components["schemas"]["BarInterval"] | null;
+            /** @description The side to trade: long, short, or both. */
+            direction: components["schemas"]["Direction"] | null;
+            /**
+             * Start Date
+             * @description The first day of a daily study.
+             */
+            start_date: string | null;
+            /**
+             * End Date
+             * @description The last day of a daily study, or the latest day a minute study may use.
+             */
+            end_date: string | null;
+            /**
+             * Training Sessions
+             * @description Sessions in a minute study's in-sample (training) segment.
+             */
+            training_sessions: number | null;
+            /**
+             * Test Sessions
+             * @description Sessions in a minute study's out-of-sample (test) segment.
+             */
+            test_sessions: number | null;
+            /**
+             * Allowed Strategies
+             * @description rule, the strategies the Research Agent writes on either bar interval, covers any indicator or trading idea that reads only the stock's own price and volume, the VIX, and the 10-year Treasury yield. The other three are ready-made for 1m bars, where a request may name them: intraday_rsi, the baseline, exits on RSI, rsi_vwap_exit at VWAP, and rsi_price_exit at either, by its entry price.
+             */
+            allowed_strategies: components["schemas"]["StrategyName"][] | null;
+            /**
+             * Max Drawdown Limit
+             * @description The deepest fall allowed, as a fraction: 15% is 0.15.
+             */
+            max_drawdown_limit: number | null;
+            /**
+             * Transaction Cost Bps
+             * @description In basis points of the traded value: 1% is 100.
+             */
+            transaction_cost_bps: number | null;
+            /**
+             * Slippage Bps
+             * @description In basis points of the traded value.
+             */
+            slippage_bps: number | null;
+            /**
+             * Borrow Bps
+             * @description The yearly fee to borrow shares for a short, in basis points.
+             */
+            borrow_bps: number | null;
+            /**
+             * Avoid Earnings
+             * @description Hold no position over the company's earnings releases.
+             */
+            avoid_earnings: boolean | null;
+            /**
+             * Avoid Fed Decisions
+             * @description Hold no position over the Federal Reserve's rate decisions.
+             */
+            avoid_fed_decisions: boolean | null;
+            /**
+             * Benchmark Symbol
+             * @description The US stock or ETF a daily study compares its return with, which no strategy reads, or NONE when the user wants none.
+             */
+            benchmark_symbol: string | null;
+            /** @description What keeps the request from becoming a goal: ambiguous_fields, wording with more than one reading, such as a cost without its unit; unsupported_request, a finance goal other than such a study, or an idea on data no strategy reads; unrelated_request, text that is not equity research. A field the request leaves out is not an issue. */
+            request_issue: components["schemas"]["RequestIssue"] | null;
+            /**
+             * Request Issue Detail
+             * @description With a request_issue, one short English sentence naming the part at issue.
+             */
+            request_issue_detail: string | null;
             /** Objective */
             objective: string;
-            /** Symbol */
-            symbol: string | null;
-            /** Bar Interval */
-            bar_interval: ("1d" | "1m") | null;
-            /** Start Date */
-            start_date: string | null;
-            /** End Date */
-            end_date: string | null;
-            /** Training Sessions */
-            training_sessions: number | null;
-            /** Test Sessions */
-            test_sessions: number | null;
-            /** Allowed Strategies */
-            allowed_strategies: components["schemas"]["StrategyName"][] | null;
-            /** Max Drawdown Limit */
-            max_drawdown_limit: number | null;
-            /** Position Tranches */
-            position_tranches: number | null;
-            /** Benchmark Symbol */
-            benchmark_symbol: string | null;
-            request_issue: components["schemas"]["RequestIssue"] | null;
-            /** Transaction Cost Bps */
-            transaction_cost_bps: number | null;
-            /** Slippage Bps */
-            slippage_bps: number | null;
         };
         /**
          * ResearchReportView
          * @description Semantic Agent report returned to the Vue application.
          */
         ResearchReportView: {
-            /** Research Objective */
-            research_objective: string;
             /** Symbol */
             symbol: string;
             /** Benchmark Symbol */
             benchmark_symbol: string | null;
-            /**
-             * Bar Interval
-             * @enum {string}
-             */
-            bar_interval: "1d" | "1m";
-            /** Data Start */
-            data_start: string | null;
-            /** Data End */
-            data_end: string | null;
-            /**
-             * Data Source
-             * @constant
-             */
-            data_source: "yfinance";
+            bar_interval: components["schemas"]["BarInterval"];
+            direction: components["schemas"]["Direction"];
+            costs: components["schemas"]["BacktestCosts"];
+            /** Avoid Earnings */
+            avoid_earnings: boolean;
+            /** Avoid Fed Decisions */
+            avoid_fed_decisions: boolean;
             /** Selected Candidate Id */
             selected_candidate_id: string | null;
-            /** Stop Reason */
-            stop_reason: string;
-            /** Research Incomplete */
-            research_incomplete: boolean;
+            /** Locked Candidate Id */
+            locked_candidate_id: string | null;
+            walk_forward: components["schemas"]["ReportWalkForward"] | null;
             /** References */
             references: components["schemas"]["ReportReferenceSegment"][];
             /** Candidates */
             candidates: components["schemas"]["ReportCandidate"][];
-            /** Initial Capital */
-            initial_capital: number;
             /** Warnings */
-            warnings: string[];
+            warnings: components["schemas"]["DataWarning"][];
             /** Limitations */
             limitations: string[];
+            /** Lock Reviews */
+            lock_reviews: components["schemas"]["ReportLockReview"][];
             /** Critic Reviews */
-            critic_reviews: components["schemas"]["CriticReviewReport"][];
-            /** Critic Review Status */
-            critic_review_status: ("not_started" | "incomplete" | "revision_requested" | "accepted" | "rejected") | null;
+            critic_reviews: components["schemas"]["CriticReview"][];
             /** Market Context Summary */
             market_context_summary: string | null;
             /** Market Context Sources */
@@ -972,7 +1366,7 @@ export interface components {
         };
         /**
          * ResearchTaskSummary
-         * @description Safe history row stored independently from the durable Graph State.
+         * @description A task's history row, stored apart from its Graph State and ordered by update.
          */
         ResearchTaskSummary: {
             /** Thread Id */
@@ -980,12 +1374,6 @@ export interface components {
             /** Request Summary */
             request_summary: string;
             status: components["schemas"]["TaskStatus"];
-            /** Agent */
-            agent?: ("research" | "critic") | null;
-            /** Last Action */
-            last_action?: string | null;
-            /** Critic Verdict */
-            critic_verdict?: ("accept" | "revise" | "reject") | null;
             /**
              * Updated At
              * Format: date-time
@@ -993,8 +1381,13 @@ export interface components {
             updated_at: string;
             /** Can Resume */
             can_resume: boolean;
-            /** Report Exists */
-            report_exists: boolean;
+            run_state: components["schemas"]["RunState"] | null;
+            /** Symbol */
+            symbol?: string | null;
+            /** Test Return */
+            test_return?: number | null;
+            /** Hold Return */
+            hold_return?: number | null;
         };
         /**
          * ResearchTaskView
@@ -1010,35 +1403,15 @@ export interface components {
             goal: components["schemas"]["ResearchGoalView"] | null;
             /** Missing Goal Fields */
             missing_goal_fields: string[];
-            /** Clarification Hints */
-            clarification_hints: string[];
-            /** Clarification Example */
-            clarification_example: string | null;
             /** Defaulted Fields */
             defaulted_fields: string[];
-            budget_used: components["schemas"]["BudgetUsage"];
-            budget_remaining: components["schemas"]["BudgetUsage"];
-            /** Active Agent */
-            active_agent: ("research" | "critic") | null;
-            /** Critic Round */
-            critic_round: number;
-            critic_verdict: components["schemas"]["CriticVerdict"] | null;
-            critic_budget_used: components["schemas"]["CriticBudgetUsage"];
-            critic_budget_remaining: components["schemas"]["CriticBudgetUsage"];
-            /** Last Agent */
-            last_agent: ("research" | "critic") | null;
-            /** Last Action */
-            last_action: string | null;
-            /** Last Observation */
-            last_observation: string | null;
-            /** Selected Fingerprint */
-            selected_fingerprint: string | null;
-            /** Stop Reason */
-            stop_reason: string | null;
+            progress: components["schemas"]["TaskProgress"] | null;
+            /** Activity */
+            activity: components["schemas"]["Activity"][];
+            stop_reason: components["schemas"]["StopReason"] | null;
             /** Report Exists */
             report_exists: boolean;
-            /** Safe Error */
-            safe_error: string | null;
+            safe_error: components["schemas"]["TaskError"] | null;
         };
         /**
          * ResumeResearchRequest
@@ -1049,6 +1422,21 @@ export interface components {
             action?: ("approve" | "reject") | null;
             answer?: components["schemas"]["ClarificationAnswer"] | null;
         };
+        /**
+         * RuleConfig
+         * @description A rule's name, and the entry and exit condition of each side it trades.
+         */
+        RuleConfig: {
+            /**
+             * Name
+             * @description A short plain-English title, such as 'New 50-day high, 3-ATR stop'.
+             */
+            name: string;
+            long_entry?: components["schemas"]["Condition"] | null;
+            long_exit?: components["schemas"]["Condition"] | null;
+            short_entry?: components["schemas"]["Condition"] | null;
+            short_exit?: components["schemas"]["Condition"] | null;
+        };
         /** Run */
         Run: {
             /**
@@ -1056,26 +1444,37 @@ export interface components {
              * Format: date
              */
             session: string;
-            /** Signal */
-            signal: number | null;
-            /** Tranches */
-            tranches: number;
+            /** Equity */
+            equity: number | null;
+            /** Replay Equity */
+            replay_equity: number | null;
+            note: components["schemas"]["Notice"] | null;
             /** Target Shares */
             target_shares: number | null;
             /** Held Shares */
-            held_shares: number;
-            /** Order Id */
-            order_id: number | null;
-            /** Note */
-            note: string | null;
-            /**
-             * Ran At
-             * Format: date-time
-             */
-            ran_at: string;
+            held_shares: number | null;
+            /** Order Status */
+            order_status: ("pending_submit" | "submitted" | "partially_filled" | "filled" | "cancelled" | "rejected") | null;
+            /** Open Price */
+            open_price: number | null;
+            /** Fill Price */
+            fill_price: number | null;
+            /** Filled Orders */
+            filled_orders: number;
+            /** Missed Orders */
+            missed_orders: number;
         };
         /** @enum {string} */
         RunState: "queued" | "running";
+        /** SchwabActivity */
+        SchwabActivity: {
+            /** Orders */
+            orders: components["schemas"]["ActivityRow"][];
+            /** Trades */
+            trades: components["schemas"]["ActivityRow"][];
+        };
+        /** @enum {string} */
+        SegmentName: "training" | "test" | "walk_forward";
         /**
          * StartResearchRequest
          * @description Validated JSON body for creating a new durable research task.
@@ -1094,19 +1493,63 @@ export interface components {
             imported: number;
             /** Skipped */
             skipped: number;
+        };
+        /** StatusView */
+        StatusView: {
             /**
-             * Uploaded At
+             * Session
+             * @enum {string}
+             */
+            session: "regular" | "pre_market" | "after_hours" | "overnight" | "closed";
+            /**
+             * Market Changes At
              * Format: date-time
              */
-            uploaded_at: string;
-        };
-        /** StopRequest */
-        StopRequest: {
-            /** Close Position */
-            close_position: boolean;
+            market_changes_at: string;
+            gateway: components["schemas"]["Connection"] | null;
+            /** Running Studies */
+            running_studies: number;
         };
         /** @enum {string} */
-        StrategyName: "moving_average" | "rsi" | "macd" | "intraday_rsi" | "rsi_price_exit" | "rsi_vwap_exit";
+        StopReason: "no_strategy" | "critic_rejected" | "market_data_download_failed" | "market_data_invalid" | "tool_budget_exhausted" | "step_budget_exhausted" | "critic_budget_exhausted";
+        /** StopRequest */
+        StopRequest: {
+            /** Close Positions */
+            close_positions: boolean;
+        };
+        StrategyConfig: components["schemas"]["RuleConfig"] | components["schemas"]["IntradayRsiConfig"];
+        /** @enum {string} */
+        StrategyName: "rule" | "intraday_rsi" | "rsi_price_exit" | "rsi_vwap_exit";
+        /** @enum {string} */
+        StudyStep: "market_data" | "round_1" | "round_2" | "round_3" | "context" | "draft";
+        /** Sync */
+        Sync: {
+            /** Added */
+            added: number;
+        };
+        /** @enum {string} */
+        TaskError: "task_failed" | "goal_parsing_failed" | "answer_not_applied";
+        /**
+         * TaskProgress
+         * @description Where a confirmed study stands, in the steps the task page shows.
+         */
+        TaskProgress: {
+            active_agent: components["schemas"]["AgentName"] | null;
+            /** Critic Round */
+            critic_round: number;
+            /** Round */
+            round: number;
+            /** Round Returns */
+            round_returns: number[];
+            /** Completed Steps */
+            completed_steps: components["schemas"]["StudyStep"][];
+            /** Tested */
+            tested: number;
+            /** Sent Back */
+            sent_back: number;
+            /** Lock Request */
+            lock_request: string | null;
+        };
         /** @enum {string} */
         TaskStatus: "awaiting_clarification" | "awaiting_confirmation" | "running" | "selected" | "no_strategy" | "critic_rejected" | "failed" | "budget_exhausted" | "rejected";
         /** Token */
@@ -1119,6 +1562,40 @@ export interface components {
              * @constant
              */
             token_type: "bearer";
+        };
+        /**
+         * TradeEvent
+         * @description One deterministic transaction and its post-trade balances; a short holds negative shares.
+         */
+        TradeEvent: {
+            /**
+             * Date
+             * Format: date-time
+             */
+            date: string;
+            /** Symbol */
+            symbol: string;
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "buy" | "sell" | "short" | "cover";
+            /** Price */
+            price: number;
+            /** Quantity */
+            quantity: number;
+            /** Trading Cost */
+            trading_cost: number;
+            /** Net Cash */
+            net_cash: number;
+            /** Realized Profit */
+            realized_profit: number | null;
+            /** Average Cost After */
+            average_cost_after: number | null;
+            /** Position Quantity After */
+            position_quantity_after: number;
+            /** Cash Balance After */
+            cash_balance_after: number;
         };
         /** ValidationError */
         ValidationError: {
@@ -1349,6 +1826,26 @@ export interface operations {
             };
         };
     };
+    list_unfinished_tasks_api_research_unfinished_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResearchTaskSummary"][];
+                };
+            };
+        };
+    };
     get_task_api_research__thread_id__get: {
         parameters: {
             query?: never;
@@ -1477,7 +1974,7 @@ export interface operations {
             };
         };
     };
-    get_account_api_trading_account_get: {
+    trading_accounts_api_trading_accounts_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -1492,7 +1989,137 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
+                    "application/json": components["schemas"]["BrokerChoice"][];
+                };
+            };
+        };
+    };
+    authorize_broker_api_trading__broker__authorize_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                broker: "futu" | "schwab";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    broker_callback_api_trading__broker__callback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                broker: "futu" | "schwab";
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuthorizationCode"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Choice"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    choose_account_api_trading__broker__account_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                broker: "futu" | "schwab";
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccountChoice"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_account_api_trading_account_get: {
+        parameters: {
+            query: {
+                broker: "ibkr" | "futu" | "schwab";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
                     "application/json": components["schemas"]["AccountView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1530,6 +2157,35 @@ export interface operations {
     };
     unlink_account_api_trading_account_delete: {
         parameters: {
+            query: {
+                broker: "ibkr" | "futu" | "schwab";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    reconnect_account_api_trading_account_reconnect_post: {
+        parameters: {
             query?: never;
             header?: never;
             path?: never;
@@ -1548,7 +2204,8 @@ export interface operations {
     };
     list_orders_api_trading_orders_get: {
         parameters: {
-            query?: {
+            query: {
+                broker: "ibkr" | "futu" | "schwab";
                 limit?: number;
             };
             header?: never;
@@ -1691,6 +2348,55 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    set_buy_limit_api_trading_buy_limit_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BuyLimit"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    pause_all_deployments_api_trading_deployments_pause_all_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -1902,7 +2608,10 @@ export interface operations {
     };
     trade_history_api_trading_history_get: {
         parameters: {
-            query?: never;
+            query: {
+                broker: "ibkr" | "futu" | "schwab";
+                limit?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1918,9 +2627,18 @@ export interface operations {
                     "application/json": components["schemas"]["HistoryTrade"][];
                 };
             };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
         };
     };
-    export_history_api_trading_exports_post: {
+    sync_history_api_trading_history_sync_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -1935,7 +2653,58 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["DownloadLink"];
+                    "application/json": components["schemas"]["Sync"];
+                };
+            };
+        };
+    };
+    export_history_api_trading_history_csv_get: {
+        parameters: {
+            query: {
+                broker: "ibkr" | "futu" | "schwab";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_status_api_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StatusView"];
                 };
             };
         };

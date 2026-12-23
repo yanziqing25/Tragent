@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { CircleAlert } from '@lucide/vue'
+import { computed, ref, shallowRef } from 'vue'
 
-import type { Order } from '@/api/types'
-import { Alert, AlertDescription } from '@/components/ui/alert'
-import { Badge } from '@/components/ui/badge'
+import type { AccountView, Order } from '@/api/types'
+import StatusBadge from '@/components/StatusBadge.vue'
+import CancelOrderDialog from '@/components/trading/CancelOrderDialog.vue'
+import OrderSummary from '@/components/trading/OrderSummary.vue'
+import { Alert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { Card, CardHeader } from '@/components/ui/card'
 import {
   Table,
   TableBody,
@@ -13,96 +16,139 @@ import {
   TableHead,
   TableHeader,
   TableRow,
+  TableSkeleton,
 } from '@/components/ui/table'
+import { t } from '@/i18n'
 import { errorMessage } from '@/lib/errors'
-import { formatMoney, formatNumber, formatUpdated } from '@/lib/formatters'
-import { isOpenOrder, ORDER_STATUS } from '@/lib/status'
+import { formatMoney, formatShares, formatUpdated } from '@/lib/formatters'
+import { noticeText } from '@/lib/notices'
+import { isOpenOrder, orderStatus } from '@/lib/status'
 import { useCancelOrder, useOrders } from '@/queries/trading'
 
-defineProps<{ currency: string }>()
+const props = defineProps<{ account: AccountView; currency: string }>()
 
-const orders = useOrders()
+const orders = useOrders(props.account)
 const cancel = useCancelOrder()
 
+// Open orders stay on top, where they can be cancelled, however many newer ones have finished.
+const listed = computed(() =>
+  [...(orders.data.value ?? [])].sort(
+    (a, b) => Number(isOpenOrder(b)) - Number(isOpenOrder(a)) || b.id - a.id,
+  ),
+)
+
+// Each order as it stood when its cancel was asked for; the broker's answer arrives as a newer copy.
+const cancelling = shallowRef(new Map<number, Order>())
+
+const forget = (orderId: number) => {
+  const next = new Map(cancelling.value)
+  next.delete(orderId)
+  cancelling.value = next
+}
+
+const confirming = ref(false)
+const confirmed = shallowRef<Order>()
+
+const askCancel = (order: Order) => {
+  confirmed.value = order
+  confirming.value = true
+}
+
+const requestCancel = (order: Order) => {
+  // The order may have changed while the dialog was open.
+  const current = orders.data.value?.find((known) => known.id === order.id) ?? order
+  cancelling.value = new Map(cancelling.value).set(order.id, current)
+  cancel.mutateAsync(order.id).catch(() => forget(order.id))
+}
+
+// Waiting lasts until the order finishes or the broker answers that the Gateway is away.
+const isCancelling = (order: Order) => {
+  const asked = cancelling.value.get(order.id)
+  return asked !== undefined && isOpenOrder(order) && !(order !== asked && order.error !== null)
+}
+
 const fill = (order: Order) =>
-  `${formatNumber(order.filled_quantity, 0)} / ${formatNumber(order.quantity, 0)}`
+  `${formatShares(order.filled_quantity)} / ${formatShares(order.quantity)}`
 </script>
 
 <template>
-  <section class="flex flex-col gap-3">
-    <h2 class="text-base font-semibold">Orders</h2>
-    <Alert v-if="orders.error.value || cancel.error.value" variant="destructive">
-      <CircleAlert />
-      <AlertDescription>
-        {{ errorMessage(orders.error.value ?? cancel.error.value) }}
-      </AlertDescription>
+  <Card as="section" pad="flush">
+    <CardHeader>{{ t('orders.title') }}</CardHeader>
+    <Alert
+      v-if="orders.error.value || cancel.error.value"
+      variant="destructive"
+      class="mx-4 mb-3 w-auto"
+    >
+      {{ errorMessage(orders.error.value ?? cancel.error.value) }}
     </Alert>
-    <div class="overflow-x-auto rounded-xl border border-border">
-      <Table class="min-w-180">
-        <TableHeader>
-          <TableRow>
-            <TableHead>Placed</TableHead>
-            <TableHead>Order</TableHead>
-            <TableHead class="text-right">Filled</TableHead>
-            <TableHead class="text-right">Avg price</TableHead>
-            <TableHead>Status</TableHead>
-            <TableHead class="text-right"><span class="sr-only">Cancel</span></TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          <TableRow v-for="order in orders.data.value ?? []" :key="order.id">
-            <TableCell class="whitespace-nowrap text-muted-foreground tabular-nums">
-              {{ formatUpdated(order.created_at) }}
-            </TableCell>
-            <TableCell class="whitespace-nowrap">
-              <span
-                class="font-medium"
-                :class="order.side === 'buy' ? 'text-success-ink' : 'text-destructive-ink'"
-                >{{ order.side === 'buy' ? 'Buy' : 'Sell' }}</span
-              >
-              {{ formatNumber(order.quantity, 0) }}
-              <span class="font-medium">{{ order.symbol }}</span>
-              <Badge v-if="order.deployment_id !== null" size="sm" class="ml-1">Strategy</Badge>
-              <span class="text-muted-foreground">
-                {{
-                  order.order_type === 'market'
-                    ? 'at market'
-                    : `limit ${formatMoney(order.limit_price, currency)}`
-                }}
+    <Table :more="orders.more.value" :load="orders.load">
+      <TableHeader>
+        <TableRow>
+          <TableHead>{{ t('orders.placed') }}</TableHead>
+          <TableHead>{{ t('orders.order') }}</TableHead>
+          <TableHead class="text-right">{{ t('orders.filled') }}</TableHead>
+          <TableHead class="text-right">{{ t('orders.avgPrice') }}</TableHead>
+          <TableHead>{{ t('common.status') }}</TableHead>
+          <TableHead class="text-right">
+            <span class="sr-only">{{ t('orders.cancel') }}</span>
+          </TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        <TableRow v-for="order in listed" :key="order.id" class="max-lg:grid-cols-3">
+          <TableCell
+            class="figures whitespace-nowrap text-muted-foreground max-lg:row-start-2 max-lg:text-small"
+          >
+            {{ formatUpdated(order.created_at) }}
+          </TableCell>
+          <TableCell class="whitespace-nowrap max-lg:col-span-2 max-lg:row-start-1">
+            <OrderSummary :order="order" :currency="currency" />
+            <StatusBadge v-if="order.deployment_id !== null" tone="neutral" class="ml-1.5">
+              {{ t('orders.strategy') }}
+            </StatusBadge>
+          </TableCell>
+          <TableCell :data-label="t('orders.filled')" class="text-right figures">
+            {{ fill(order) }}
+          </TableCell>
+          <TableCell :data-label="t('orders.avgPrice')" class="text-right figures">
+            {{ formatMoney(order.avg_fill_price, currency) }}
+          </TableCell>
+          <TableCell class="max-lg:col-start-3 max-lg:row-start-1 max-lg:justify-self-end">
+            <div class="flex flex-col gap-0.5 max-lg:items-end">
+              <StatusBadge :tone="orderStatus(order.status).tone">
+                {{ orderStatus(order.status).label }}
+              </StatusBadge>
+              <span v-if="order.error" class="max-w-60 text-xs text-muted-foreground">
+                {{ noticeText(order.error) }}
               </span>
-            </TableCell>
-            <TableCell class="text-right tabular-nums">{{ fill(order) }}</TableCell>
-            <TableCell class="text-right tabular-nums">
-              {{ formatMoney(order.avg_fill_price, currency) }}
-            </TableCell>
-            <TableCell>
-              <div class="flex flex-col gap-0.5">
-                <Badge :variant="ORDER_STATUS[order.status].tone" size="sm">
-                  {{ ORDER_STATUS[order.status].label }}
-                </Badge>
-                <span v-if="order.error" class="max-w-60 text-xs text-muted-foreground">
-                  {{ order.error }}
-                </span>
-              </div>
-            </TableCell>
-            <TableCell class="text-right">
-              <Button
-                v-if="isOpenOrder(order)"
-                variant="ghost"
-                size="sm"
-                :disabled="cancel.isLoading.value"
-                @click="cancel.mutate(order.id)"
-              >
-                Cancel
-              </Button>
-            </TableCell>
-          </TableRow>
-          <TableEmpty v-if="orders.isPending.value" :colspan="6">Loading orders…</TableEmpty>
-          <TableEmpty v-else-if="!orders.data.value?.length" :colspan="6">
-            No orders yet.
-          </TableEmpty>
-        </TableBody>
-      </Table>
-    </div>
-  </section>
+            </div>
+          </TableCell>
+          <TableCell
+            class="text-right max-lg:col-span-3"
+            :class="!isOpenOrder(order) && 'max-lg:hidden'"
+          >
+            <Button
+              v-if="isOpenOrder(order)"
+              variant="ghost"
+              size="sm"
+              @click="askCancel(order)"
+              :loading="isCancelling(order)"
+            >
+              {{ isCancelling(order) ? t('orders.cancelling') : t('orders.cancel') }}
+            </Button>
+          </TableCell>
+        </TableRow>
+        <TableSkeleton v-if="orders.isPending.value" :columns="6" />
+        <TableEmpty v-else-if="!orders.data.value?.length" :colspan="6">
+          {{ t('orders.empty') }}
+        </TableEmpty>
+      </TableBody>
+    </Table>
+    <CancelOrderDialog
+      v-model:open="confirming"
+      :order="confirmed"
+      :currency="currency"
+      @confirm="requestCancel"
+    />
+  </Card>
 </template>

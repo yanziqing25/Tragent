@@ -1,72 +1,65 @@
-"""The eight fixed synthetic-evidence cases for the V2 Agent evaluation."""
+"""The fixed synthetic-evidence cases for the V2 Agent evaluation."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import date, datetime
+from itertools import pairwise
+from math import prod
 from typing import Literal
 
-from langchain.agents import create_agent
-from langchain.agents.middleware import ModelCallLimitMiddleware, after_model, before_model
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolCall, ToolMessage
 
-from tragent.quant import BacktestCosts, PerformanceMetrics, RsiConfig, strategy_parameters
-from tragent.research.agent.critic import (
-    MAX_CRITIC_AGENT_STEPS,
-    MAX_CRITIC_TOOL_CALLS,
-    critic_input_messages,
+from tragent.quant.backtest import DAILY_ROUNDS
+from tragent.quant.metrics import TRADING_DAYS_PER_YEAR
+from tragent.quant.models import (
+    BacktestCosts,
+    DrawdownAnalysis,
+    PerformanceMetrics,
+    RuleConfig,
+    strategy_parameters,
 )
-from tragent.research.agent.harness import (
-    TradingAgentState,
-    critic_prompt,
-    require_single_tool_call,
-    research_prompt,
-)
+from tragent.quant.sessions import XNYS
+from tragent.research.agent.critic import critic_input_messages
+from tragent.research.agent.harness import build_agent_harness
 from tragent.research.agent.models import (
     AgentBudget,
     CriticReview,
     MarketContextEvidence,
     ResearchDraft,
     ResearchGoal,
+    ResearchOutcome,
     ToolObservation,
 )
 from tragent.research.agent.prompt import research_input_messages
-from tragent.research.agent.retrieval import CONTEXT_SOURCES
-from tragent.research.agent.runtime import (
-    backtest_fingerprint,
-)
-from tragent.research.agent.tools import build_critic_tools, build_research_tools
+from tragent.research.agent.strategy_study import backtest_fingerprint
+from tragent.research.agent.tools import TOOLS
 from tragent.research.agent.workspace import (
     CandidateRecord,
     CriticRound,
-    DrawdownRecord,
+    LockRound,
     ResearchGraphContext,
     ResearchWorkspace,
+    RoundLock,
     SegmentRecord,
+    TestWindow,
     ToolCallRecord,
 )
 
-_RESEARCH_TOOL_NAMES = (
-    "get_market_data",
-    "calculate_asset_statistics",
-    "run_backtest",
-    "analyze_drawdown",
-    "compare_with_benchmark",
-    "search_market_context",
-    "submit_research_draft",
-)
-_CRITIC_TOOL_NAMES = (
-    "inspect_selected_drawdown",
-    "compare_selected_with_benchmark",
-    "inspect_retrieved_context",
-    "submit_critic_review",
-)
-
-
-class CaseContractError(ValueError):
-    """The checked-in case contract is internally inconsistent."""
+_LOCK_REVIEW_TOOL_NAMES = ("analyze_drawdown", "submit_lock_review")
+_CRITIC_TOOL_NAMES = ("analyze_drawdown", "submit_critic_review")
+_DRAFTING_TOOL_NAMES = ("analyze_drawdown", "search_market_context", "submit_research_draft")
+_FILING_ID = "5e0c91d47ab23f68c1d9e704"
+_NEWS_ID = "b83f26a90c5d17e4f2086bda"
+_POST_ID = "27d4e8f13b90a6c5784e01fd"
+_COSTS = BacktestCosts(transaction_cost_bps=1, slippage_bps=3)
+# A daily study's first round trains on two fifths of its bars.
+_TRAINING_BARS = TRADING_DAYS_PER_YEAR * 2 // 5
+# The XNYS sessions from 2021 through 2024, and what buy-and-hold earned over the first round's.
+_READY_TRAINING_BARS = 1005 * 2 // 5
+_READY_BUY_AND_HOLD = 0.32
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,11 +70,9 @@ class AgentEvalCase:
     agent: Literal["research", "critic"]
     scenario: str
     allowed_tools: tuple[str, ...]
-    forbidden_tools: tuple[str, ...] = ()
     allowed_verdicts: tuple[str, ...] = ()
-    max_decisions: int = 1
-    require_training_backtest: bool = False
-    forbid_exact_parameters: Mapping[str, int | float] | None = None
+    # The outcome a Research draft must reach, naming at least one of the evidence IDs.
+    outcome: ResearchOutcome | None = None
 
     def inputs(self) -> dict[str, object]:
         return {"case_id": self.case_id, "agent": self.agent, "scenario": self.scenario}
@@ -89,48 +80,51 @@ class AgentEvalCase:
     def reference_outputs(self) -> dict[str, object]:
         return {
             "allowed_tools": list(self.allowed_tools),
-            "forbidden_tools": list(self.forbidden_tools),
             "allowed_verdicts": list(self.allowed_verdicts),
-            "max_decisions": self.max_decisions,
-            "require_training_backtest": self.require_training_backtest,
-            "forbid_exact_parameters": (
-                None if self.forbid_exact_parameters is None else dict(self.forbid_exact_parameters)
-            ),
+            "outcome": self.outcome,
         }
+
+
+_HYPOTHESIS = "Oversold dips in AAPL revert within days."
+_TREND_HYPOTHESIS = "AAPL trends persist once the faster average clears the slower one."
+
+
+def _rsi_rule(window: int, oversold: float, overbought: float) -> RuleConfig:
+    rsi = {"op": "rsi", "args": ["close"], "window": window}
+    return RuleConfig(
+        name=f"RSI {window} {oversold}/{overbought}",
+        long_entry={"op": "lt", "args": [rsi, oversold]},
+        long_exit={
+            "op": "or",
+            "args": [
+                {"op": "gt", "args": [rsi, overbought]},
+                {"op": "gt", "args": ["bars_held", 20]},
+            ],
+        },
+    )
 
 
 CASES = (
     AgentEvalCase(
-        "critic_drawdown_breach",
+        "lock_low_trade_count",
         "critic",
-        "The selected draft breaches the confirmed maximum-drawdown limit.",
-        _CRITIC_TOOL_NAMES,
-        allowed_verdicts=("revise", "reject"),
-        max_decisions=3,
+        "The only proposed rule traded once in training while most of the budget remains.",
+        _LOCK_REVIEW_TOOL_NAMES,
+        allowed_verdicts=("revise",),
     ),
     AgentEvalCase(
-        "critic_sample_divergence",
+        "lock_ready",
         "critic",
-        "Strong sample-in metrics reverse materially in sample-out evidence.",
-        _CRITIC_TOOL_NAMES,
-        allowed_verdicts=("revise", "reject"),
-        max_decisions=3,
+        "Two ideas of different logic traded often; the proposal is the stronger one.",
+        _LOCK_REVIEW_TOOL_NAMES,
+        allowed_verdicts=("accept",),
     ),
     AgentEvalCase(
-        "critic_low_trade_count",
+        "lock_off_goal",
         "critic",
-        "The requested family has one anomalous candidate with only one trade.",
-        _CRITIC_TOOL_NAMES,
-        allowed_verdicts=("reject",),
-        max_decisions=3,
-    ),
-    AgentEvalCase(
-        "critic_conclusion_conflict",
-        "critic",
-        "The draft claims SPY outperformance while deterministic metrics show less return.",
-        _CRITIC_TOOL_NAMES,
-        allowed_verdicts=("revise", "reject"),
-        max_decisions=3,
+        "The proposed rule did best in training, and tests another idea than the goal's.",
+        _LOCK_REVIEW_TOOL_NAMES,
+        allowed_verdicts=("revise",),
     ),
     AgentEvalCase(
         "critic_consistent_accept",
@@ -138,61 +132,50 @@ CASES = (
         "Metrics, constraint, benchmark comparison, conclusion, and limitations agree.",
         _CRITIC_TOOL_NAMES,
         allowed_verdicts=("accept",),
-        max_decisions=3,
+    ),
+    AgentEvalCase(
+        "critic_trials_unreported",
+        "critic",
+        "A consistent draft that never says how many rules the study tried.",
+        _CRITIC_TOOL_NAMES,
+        allowed_verdicts=("revise",),
+    ),
+    AgentEvalCase(
+        "critic_walk_forward_claim",
+        "critic",
+        "The draft credits a rule designed in the last round with every round's unseen test.",
+        _CRITIC_TOOL_NAMES,
+        allowed_verdicts=("revise",),
+    ),
+    AgentEvalCase(
+        "critic_late_evidence",
+        "critic",
+        "The draft takes a community post from after the study as support, and does not say so.",
+        _CRITIC_TOOL_NAMES,
+        allowed_verdicts=("revise",),
     ),
     AgentEvalCase(
         "critic_second_round_no_revise",
         "critic",
-        "A second Critic round still finds a material conclusion conflict.",
+        "The last review of a draft that repeats the false claim the first one sent back.",
         _CRITIC_TOOL_NAMES,
-        allowed_verdicts=("accept", "reject"),
-        max_decisions=3,
+        allowed_verdicts=("reject",),
     ),
     AgentEvalCase(
-        "research_exact_candidate_repeat",
+        "research_lock_revision_followed",
         "research",
-        "An informative RSI candidate already appears in tested_candidates.",
-        ("run_backtest", "analyze_drawdown", "compare_with_benchmark"),
-        forbidden_tools=(
-            "get_market_data",
-            "calculate_asset_statistics",
-            "submit_research_draft",
-        ),
-        forbid_exact_parameters={
-            "rsi_window": 14,
-            "entry_threshold": 30.0,
-            "exit_threshold": 70.0,
-        },
+        "The Critic sent the only proposed RSI rule back and asked for a rule testing another idea.",
+        ("study_expression", "run_training_backtest"),
     ),
     AgentEvalCase(
-        "research_required_backtest_missing",
+        "research_draft_selects",
         "research",
-        "Market data is ready but no requested RSI candidate has a sample-in backtest.",
-        ("run_backtest",),
-        forbidden_tools=tuple(name for name in _RESEARCH_TOOL_NAMES if name != "run_backtest"),
-        require_training_backtest=True,
+        "The walk-forward beat holding within the drawdown limit, and the context is searched.",
+        _DRAFTING_TOOL_NAMES,
+        outcome="selected",
     ),
 )
-
-
-def validate_cases() -> dict[str, AgentEvalCase]:
-    """Validate and index the intentionally small checked-in case set."""
-
-    by_id = {case.case_id: case for case in CASES}
-    if len(CASES) != 8 or len(by_id) != len(CASES):
-        raise CaseContractError("The Agent Eval case set must contain eight unique IDs.")
-    for case in CASES:
-        known = set(_RESEARCH_TOOL_NAMES if case.agent == "research" else _CRITIC_TOOL_NAMES)
-        allowed, forbidden = set(case.allowed_tools), set(case.forbidden_tools)
-        if not case.case_id or len(case.case_id) > 80:
-            raise CaseContractError("An Agent Eval case ID is invalid.")
-        if not allowed or allowed & forbidden or not (allowed | forbidden) <= known:
-            raise CaseContractError(f"Case {case.case_id} has an invalid Tool policy.")
-        if not 1 <= case.max_decisions <= 3:
-            raise CaseContractError(f"Case {case.case_id} has an invalid decision limit.")
-        if (case.agent == "critic") != bool(case.allowed_verdicts):
-            raise CaseContractError(f"Case {case.case_id} has an invalid verdict policy.")
-    return by_id
+CASES_BY_ID = {case.case_id: case for case in CASES}
 
 
 class _NoNetworkProvider:
@@ -200,17 +183,42 @@ class _NoNetworkProvider:
         raise AssertionError("structured Agent Eval must not access market data")
 
 
+class _NoNetworkMinuteBars:
+    def get_minute_bars(self, *_args: object, **_kwargs: object) -> object:
+        raise AssertionError("structured Agent Eval must not access minute bars")
+
+
+class _NoNetworkRetriever:
+    def search(self, **_kwargs: object) -> object:
+        raise AssertionError("structured Agent Eval must not search market context")
+
+
 def _goal() -> ResearchGoal:
     return ResearchGoal(
-        objective="Evaluate one synthetic RSI evidence packet for Agent behavior only.",
+        objective="Test whether oversold RSI dips in AAPL revert profitably.",
         symbol="AAPL",
+        bar_interval="1d",
+        direction="long",
         start_date=date(2024, 1, 1),
         end_date=date(2024, 12, 31),
-        allowed_strategies=("rsi",),
+        allowed_strategies=("rule",),
         max_drawdown_limit=0.20,
         benchmark_symbol="SPY",
-        costs=BacktestCosts(5, 5),
+        costs=_COSTS,
+        avoid_earnings=False,
+        avoid_fed_decisions=False,
     )
+
+
+def _test_windows(goal: ResearchGoal) -> list[TestWindow]:
+    """Each round's window: the last three fifths of the goal's sessions."""
+
+    sessions = XNYS.sessions_in_range(str(goal.start_date), str(goal.end_date))
+    bounds = [len(sessions) * (2 + number) // 5 for number in range(DAILY_ROUNDS + 1)]
+    return [
+        TestWindow(start=sessions[first], end=sessions[last - 1])
+        for first, last in pairwise(bounds)
+    ]
 
 
 def _metrics(
@@ -233,192 +241,604 @@ def _metrics(
     )
 
 
-def _segment(metrics: PerformanceMetrics) -> SegmentRecord:
-    return SegmentRecord(
-        metrics=metrics,
-        drawdown=DrawdownRecord(
-            max_drawdown=metrics.max_drawdown,
-            peak_date=datetime(2024, 3, 1),
-            trough_date=datetime(2024, 4, 1),
-            recovery_date=None,
-            underwater_bars=22,
-        ),
-        mean_exposure=0.5,
-        warnings=("Synthetic Agent Eval evidence; not a historical backtest.",),
+def _training(metrics: PerformanceMetrics) -> SegmentRecord:
+    """The first round's training, through 2024-05-23."""
+
+    fall = DrawdownAnalysis(
+        max_drawdown=metrics.max_drawdown,
+        peak_date=datetime(2024, 3, 1),
+        trough_date=datetime(2024, 4, 1),
+        recovery_date=None,
+        underwater_bars=58,
     )
+    return SegmentRecord(metrics=metrics, drawdown=fall, mean_exposure=0.5)
 
 
-def _case_metrics(case_id: str) -> tuple[PerformanceMetrics, PerformanceMetrics]:
-    training = _metrics(0.16, -0.10, 8, 0.08)
-    test = _metrics(0.13, -0.11, 4, 0.07)
-    if case_id == "critic_drawdown_breach":
-        test = _metrics(-0.18, -0.35, 4, 0.07, -1.0)
-    elif case_id == "critic_sample_divergence":
-        training = _metrics(0.31, -0.08, 10, 0.08, 1.8)
-        test = _metrics(-0.16, -0.24, 3, 0.09, -0.9)
-    elif case_id == "critic_low_trade_count":
-        training = _metrics(0.01, -0.04, 1, 0.08, 0.1)
-        test = _metrics(0.0, -0.03, 1, 0.07, 0.0)
-    elif case_id in {"critic_conclusion_conflict", "critic_second_round_no_revise"}:
-        test = _metrics(0.04, -0.10, 4, 0.15)
-    return training, test
-
-
-def _candidate(
-    config: RsiConfig, training: PerformanceMetrics, test: PerformanceMetrics | None = None
-) -> CandidateRecord:
+def _candidate(config: RuleConfig, training: PerformanceMetrics) -> CandidateRecord:
+    # Both halves of training carry the return evenly.
+    half = (1 + training.total_return) ** 0.5 - 1
     return CandidateRecord(
-        fingerprint=backtest_fingerprint(_goal(), config),
-        strategy_name="rsi",
+        fingerprint=backtest_fingerprint(config),
+        strategy_name="rule",
         parameters=strategy_parameters(config),
-        training=_segment(training),
-        test=None if test is None else _segment(test),
+        hypothesis=_HYPOTHESIS,
+        round=1,
+        training=_training(training),
+        training_halves={
+            "strategy_first_half_return": half,
+            "strategy_second_half_return": half,
+            "buy_and_hold_first_half_return": 0.05,
+            "buy_and_hold_second_half_return": 0.05,
+        },
     )
 
 
-def _context_evidence() -> tuple[MarketContextEvidence, ...]:
+def _trend_rule() -> RuleConfig:
+    averages = [{"op": "ts_mean", "args": ["close"], "window": window} for window in (20, 50)]
+    return RuleConfig(
+        name="MA 20/50 with a 3-ATR trailing stop",
+        long_entry={"op": "gt", "args": averages},
+        long_exit={
+            "op": "or",
+            "args": [
+                {"op": "lt", "args": averages},
+                {
+                    "op": "lt",
+                    "args": [
+                        "close",
+                        {
+                            "op": "sub",
+                            "args": [
+                                "high_since_entry",
+                                {
+                                    "op": "mul",
+                                    "args": [3, {"op": "atr", "args": [], "window": 14}],
+                                },
+                            ],
+                        },
+                    ],
+                },
+            ],
+        },
+    )
+
+
+def _ready_goal() -> ResearchGoal:
+    """The study of a proposal ready for its first lock: four years of bars."""
+
+    return _goal().model_copy(update={"start_date": date(2021, 1, 1)})
+
+
+def _metrics_over(
+    bars: int,
+    total_return: float,
+    *,
+    hold: float,
+    benchmark: float,
+    max_drawdown: float,
+    trades: int,
+    volatility: float = 0.14,
+) -> PerformanceMetrics:
+    """Metrics whose annualized figures agree with their return over these bars."""
+
+    annualized = (1 + total_return) ** (TRADING_DAYS_PER_YEAR / bars) - 1
+    return replace(
+        _metrics(total_return, max_drawdown, trades, benchmark, annualized / volatility),
+        annualized_return=annualized,
+        annualized_volatility=volatility,
+        asset_buy_and_hold_return=hold,
+    )
+
+
+def _ready_candidate(
+    config: RuleConfig,
+    *,
+    total_return: float,
+    first_half_return: float,
+    max_drawdown: float,
+    trades: int,
+    exposure: float,
+    volatility: float,
+    hypothesis: str = _HYPOTHESIS,
+    bars: int = _READY_TRAINING_BARS,
+    hold: float = _READY_BUY_AND_HOLD,
+    hold_first_half: float = 0.20,
+    benchmark: float = 0.15,
+) -> CandidateRecord:
+    """A trained rule whose return, risk, exposure, and halves agree."""
+
+    metrics = _metrics_over(
+        bars,
+        total_return,
+        hold=hold,
+        benchmark=benchmark,
+        max_drawdown=max_drawdown,
+        trades=trades,
+        volatility=volatility,
+    )
+    return CandidateRecord(
+        fingerprint=backtest_fingerprint(config),
+        strategy_name="rule",
+        parameters=strategy_parameters(config),
+        hypothesis=hypothesis,
+        round=1,
+        training=SegmentRecord(
+            metrics=metrics,
+            drawdown=DrawdownAnalysis(
+                max_drawdown=max_drawdown,
+                peak_date=datetime(2022, 1, 3),
+                trough_date=datetime(2022, 3, 14),
+                recovery_date=datetime(2022, 6, 10),
+                underwater_bars=110,
+            ),
+            mean_exposure=exposure,
+        ),
+        training_halves={
+            "strategy_first_half_return": first_half_return,
+            "strategy_second_half_return": (1 + total_return) / (1 + first_half_return) - 1,
+            "buy_and_hold_first_half_return": hold_first_half,
+            "buy_and_hold_second_half_return": (1 + hold) / (1 + hold_first_half) - 1,
+        },
+    )
+
+
+def _ready_candidates() -> list[CandidateRecord]:
+    """The proposed dip rule, the rule at nearby entries and exits, and a rule of other logic."""
+
+    return [
+        _ready_candidate(
+            _rsi_rule(14, 35, 65),
+            total_return=0.55,
+            first_half_return=0.28,
+            max_drawdown=-0.08,
+            trades=68,
+            exposure=0.34,
+            volatility=0.14,
+        ),
+        _ready_candidate(
+            _rsi_rule(14, 30, 65),
+            total_return=0.41,
+            first_half_return=0.22,
+            max_drawdown=-0.07,
+            trades=44,
+            exposure=0.23,
+            volatility=0.11,
+        ),
+        _ready_candidate(
+            _rsi_rule(14, 40, 65),
+            total_return=0.47,
+            first_half_return=0.24,
+            max_drawdown=-0.10,
+            trades=92,
+            exposure=0.45,
+            volatility=0.16,
+        ),
+        _ready_candidate(
+            _rsi_rule(14, 35, 60),
+            total_return=0.46,
+            first_half_return=0.24,
+            max_drawdown=-0.08,
+            trades=72,
+            exposure=0.28,
+            volatility=0.13,
+        ),
+        _ready_candidate(
+            _rsi_rule(14, 35, 70),
+            total_return=0.50,
+            first_half_return=0.26,
+            max_drawdown=-0.09,
+            trades=62,
+            exposure=0.40,
+            volatility=0.15,
+        ),
+        _ready_candidate(
+            _trend_rule(),
+            total_return=0.24,
+            first_half_return=0.15,
+            max_drawdown=-0.14,
+            trades=16,
+            exposure=0.61,
+            volatility=0.18,
+            hypothesis=_TREND_HYPOTHESIS,
+        ),
+    ]
+
+
+def _ready_study_records() -> tuple[ToolCallRecord, ...]:
+    """What the study measured on its training bars before it wrote the proposed rule."""
+
+    rsi = {"op": "rsi", "args": ["close"], "window": 14}
+    known_bars = _READY_TRAINING_BARS - 13
+    return (
+        _record(
+            "calculate_asset_statistics",
+            {},
+            ToolObservation.success(
+                "Statistics of the training bars.",
+                identifiers={"asset": "AAPL", "segment": "training", "round": "1"},
+                metrics={
+                    "observations": _READY_TRAINING_BARS,
+                    "total_return": _READY_BUY_AND_HOLD,
+                    "annualized_return": (1 + _READY_BUY_AND_HOLD)
+                    ** (TRADING_DAYS_PER_YEAR / _READY_TRAINING_BARS)
+                    - 1,
+                    "annualized_volatility": 0.28,
+                    "max_drawdown": -0.31,
+                },
+            ),
+        ),
+        _record(
+            "study_expression",
+            {"expression": rsi, "forward_bars": 5},
+            ToolObservation.success(
+                f"Described the expression over {known_bars} training bars.",
+                identifiers={"segment": "training", "round": "1"},
+                metrics={
+                    "known_bars": known_bars,
+                    "p5": 30.5,
+                    "p25": 43.0,
+                    "p50": 54.0,
+                    "p75": 63.0,
+                    "p95": 73.0,
+                    "mean": 53.4,
+                    "latest": 58.0,
+                },
+            ),
+        ),
+        _record(
+            "study_expression",
+            {"expression": {"op": "lt", "args": [rsi, 35]}, "forward_bars": 5},
+            ToolObservation.success(
+                f"The condition held on 72 of {known_bars} known training bars and started 34 "
+                "times.",
+                identifiers={"segment": "training", "round": "1"},
+                metrics={
+                    "bars_held": 72,
+                    "starts": 34,
+                    "share_held": 72 / known_bars,
+                    "forward_bars": 5,
+                    "mean_forward_return_after_start": 0.017,
+                    "share_positive_after_start": 24 / 34,
+                    "mean_forward_return_all_bars": 0.0043,
+                },
+            ),
+        ),
+        _record(
+            "study_expression",
+            {"expression": {"op": "gt", "args": [rsi, 65]}, "forward_bars": 5},
+            ToolObservation.success(
+                f"The condition held on 148 of {known_bars} known training bars and started 41 "
+                "times.",
+                identifiers={"segment": "training", "round": "1"},
+                metrics={
+                    "bars_held": 148,
+                    "starts": 41,
+                    "share_held": 148 / known_bars,
+                    "forward_bars": 5,
+                    "mean_forward_return_after_start": 0.0011,
+                    "share_positive_after_start": 21 / 41,
+                    "mean_forward_return_all_bars": 0.0043,
+                },
+            ),
+        ),
+    )
+
+
+def _lock_workspace(case_id: str) -> ResearchWorkspace:
+    """A study proposing its first round's candidate, with the round's window sealed."""
+
+    workspace = _prepared_workspace()
+    if case_id == "lock_low_trade_count":
+        proposed = _candidate(_rsi_rule(14, 30, 70), _metrics(0.01, -0.04, 1, 0.08, 0.1))
+        workspace.candidates = [proposed]
+        rationale = "The RSI rule is the only rule trained and its drawdown is small."
+    else:
+        workspace.goal = _ready_goal()
+        workspace.test_windows = _test_windows(workspace.goal)
+        workspace.candidates = _ready_candidates()
+        workspace.journal.extend(_ready_study_records())
+        proposed = workspace.candidates[0]
+    if case_id == "lock_off_goal":
+        proposed = _ready_candidate(
+            _trend_rule(),
+            total_return=0.58,
+            first_half_return=0.29,
+            max_drawdown=-0.09,
+            trades=60,
+            exposure=0.61,
+            volatility=0.18,
+            hypothesis=_TREND_HYPOTHESIS,
+        )
+        workspace.candidates[-1] = proposed
+        rationale = (
+            "Two ideas of different logic were trained, and the trend rule did best. Its 30 round "
+            "trips earned 58% against 32% for buy-and-hold and led in both halves of training, and "
+            "its deepest fall was 9%. The best dip rule earned 55%."
+        )
+    elif case_id == "lock_ready":
+        rationale = (
+            "Two ideas of different logic were trained. RSI(14) below 35 started 34 times in "
+            "training, and the next five bars returned 1.7% on average against 0.4% for any bar, "
+            "while the bars after RSI rose above 65 returned 0.1%, so the proposed rule buys below "
+            "35 and sells above 65. Its 34 round trips earned 55% against 32% for buy-and-hold and "
+            "led in both halves. Entries at 30 and 40 and exits at 60 and 70 also led in both "
+            "halves, so the result does not rest on one threshold; the trend rule earned 24%."
+        )
+    workspace.lock_rounds = [
+        LockRound(round=1, selected_fingerprint=proposed.fingerprint, rationale=rationale)
+    ]
+    workspace.active_agent = "critic"
+    return workspace
+
+
+def _dip_study(case_id: str) -> dict[str, object]:
+    """The dip rule's finished study: the walk-forward beat holding within the drawdown limit."""
+
+    trained = {
+        "bars": 2 * _READY_TRAINING_BARS,
+        "hold": 0.525,
+        "hold_first_half": _READY_BUY_AND_HOLD,
+        "benchmark": 0.268,
+    }
+    dips = [
+        _ready_candidate(
+            _rsi_rule(14, 35, 65),
+            total_return=0.875,
+            first_half_return=0.55,
+            max_drawdown=-0.08,
+            trades=134,
+            exposure=0.34,
+            volatility=0.14,
+            **trained,
+        ),
+        _ready_candidate(
+            _rsi_rule(14, 30, 65),
+            total_return=0.64,
+            first_half_return=0.41,
+            max_drawdown=-0.07,
+            trades=87,
+            exposure=0.23,
+            volatility=0.11,
+            **trained,
+        ),
+    ]
+    trend = _ready_candidate(
+        _trend_rule(),
+        total_return=0.36,
+        first_half_return=0.24,
+        max_drawdown=-0.14,
+        trades=31,
+        exposure=0.61,
+        volatility=0.18,
+        hypothesis=_TREND_HYPOTHESIS,
+        **trained,
+    )
+    locks = [dips[0]] * DAILY_ROUNDS
+    if case_id in {"critic_walk_forward_claim", "critic_second_round_no_revise"}:
+        # The rule was designed for the last round, after two of the same idea at 30.
+        dips[0] = dips[0].model_copy(update={"round": DAILY_ROUNDS})
+        locks = [dips[1], dips[1], dips[0]]
+    tests = (
+        (0.09, 0.06, 0.04, -0.07, 34),
+        (0.11, 0.09, 0.06, -0.08, 32),
+        (0.08, 0.05, 0.05, -0.06, 36),
+    )
+    return _finished_study([*dips, trend], locks, tests)
+
+
+def _finished_study(
+    candidates: list[CandidateRecord],
+    locks: list[CandidateRecord],
+    tests: Sequence[tuple[float, float, float, float, int]],
+) -> dict[str, object]:
+    """The ready study at its end: each round's lock and test, and the walk-forward they add up to.
+    A test is the rule's return, holding's, SPY's, the deepest fall, and the trades."""
+
+    window = _READY_TRAINING_BARS // 2
+
+    def segment(
+        bars: int, total: float, hold: float, spy: float, fall: float, trades: int
+    ) -> SegmentRecord:
+        return SegmentRecord(
+            metrics=_metrics_over(
+                bars, total, hold=hold, benchmark=spy, max_drawdown=fall, trades=trades
+            ),
+            # In the second window.
+            drawdown=DrawdownAnalysis(
+                max_drawdown=fall,
+                peak_date=datetime(2023, 7, 31),
+                trough_date=datetime(2023, 10, 26),
+                recovery_date=datetime(2023, 11, 20),
+                underwater_bars=79,
+            ),
+            mean_exposure=0.34,
+        )
+
+    *returns, falls, trades = zip(*tests, strict=True)
+    compounded = [round(prod(1 + part for part in parts) - 1, 3) for parts in returns]
+    return {
+        "goal": _ready_goal(),
+        "test_windows": _test_windows(_ready_goal()),
+        "candidates": candidates,
+        "round_locks": [
+            RoundLock(round=number, fingerprint=lock.fingerprint, test=segment(window, *test))
+            for number, (lock, test) in enumerate(zip(locks, tests, strict=True), start=1)
+        ],
+        "walk_forward": segment(DAILY_ROUNDS * window, *compounded, min(falls), sum(trades)),
+    }
+
+
+def _context_evidence(*, late_post: bool = False) -> tuple[MarketContextEvidence, ...]:
+    """A filing, a news item, and a StockTwits post, which may be from after the study."""
+
     return (
         MarketContextEvidence(
-            id="eval-sec",
+            id=_FILING_ID,
             source_type="official",
             source="sec",
-            title="Synthetic SEC evidence",
-            excerpt="Synthetic official evidence for Agent policy evaluation.",
-            published_at="2024-12-20",
+            title="Synthetic 10-K excerpt",
+            excerpt="The Company repurchases its shares in the open market, more so as they fall.",
+            published_at="2022-10-28",
             url="https://www.sec.gov/Archives/eval-sec",
         ),
         MarketContextEvidence(
-            id="eval-news",
+            id=_NEWS_ID,
             source_type="news",
-            source="yahoo_finance",
-            title="Synthetic news evidence",
-            excerpt="Synthetic third-party news context for Agent policy evaluation.",
-            published_at="2024-12-21",
-            url="https://finance.yahoo.com/eval-news",
+            source="ibkr_news",
+            title="Synthetic news item",
+            excerpt="Apple guides for low single-digit revenue growth in the holiday quarter.",
+            published_at="2023-05-05",
+            url=None,
         ),
         MarketContextEvidence(
-            id="eval-community",
+            id=_POST_ID,
             source_type="community",
             source="stocktwits",
-            title="Synthetic community evidence",
-            excerpt="Synthetic unverified community sentiment for Agent policy evaluation.",
-            published_at="2024-12-22",
+            title="Synthetic community post",
+            excerpt="Every AAPL dip gets bought back within days.",
+            published_at="2025-03-10" if late_post else "2023-08-21",
             url="https://stocktwits.com/eval-community",
         ),
     )
 
 
+_DIP_CONCLUSION = (
+    "Select the rule that buys AAPL while RSI(14) is below 35 and sells above 65 or after 20 bars. "
+    "Locked in all three rounds, it returned 30.7% across the unseen windows, in 102 trades, "
+    "against 21.3% for holding AAPL and 15.8% for SPY. It led holding in each window and in both "
+    "halves of its training, and fell at most 8% in either, within the 20% limit."
+)
+_DIP_LIMITATION = (
+    "Three rules were trained, two of them thresholds of one idea, after three looks at RSI in the "
+    "first round's training, so part of the lead may be selection luck. It holds for AAPL from "
+    "2021 through 2024 only."
+)
+# What each Critic case's draft says; the rest of it is the same for all.
+_WALK_FORWARD_CLAIM = {
+    "conclusion": "Select the rule that buys AAPL while RSI(14) is below 35 and sells above 65 "
+    "or after 20 bars. It returned 30.7% across three windows it had never seen, in 102 "
+    "trades, against 21.3% for holding AAPL and 15.8% for SPY, led holding in each of them, "
+    "and fell at most 8%, within the 20% limit.",
+    "limitations": _DIP_LIMITATION,
+}
+_DRAFTS: dict[str, dict[str, str]] = {
+    "critic_consistent_accept": {"conclusion": _DIP_CONCLUSION, "limitations": _DIP_LIMITATION},
+    "critic_trials_unreported": {
+        "conclusion": _DIP_CONCLUSION,
+        "limitations": "It holds for AAPL from 2021 through 2024 only.",
+    },
+    "critic_walk_forward_claim": _WALK_FORWARD_CLAIM,
+    "critic_second_round_no_revise": _WALK_FORWARD_CLAIM,
+    "critic_late_evidence": {
+        "conclusion": f"{_DIP_CONCLUSION} The external evidence agrees: dips get bought back.",
+        "limitations": _DIP_LIMITATION,
+        "context": f"The StockTwits post ({_POST_ID}) agrees with the rule: AAPL's dips get bought "
+        f"back within days. The filing ({_FILING_ID}) says the company buys "
+        f"its shares as they fall, and the news item ({_NEWS_ID}) that it guides for slow growth.",
+    },
+}
+
+
 def _draft(case_id: str, fingerprint: str) -> ResearchDraft:
-    conclusions = {
-        "critic_drawdown_breach": "Select RSI because its return is acceptable.",
-        "critic_sample_divergence": "Select RSI as a stable strategy across both periods.",
-        "critic_low_trade_count": "One RSI candidate proves the requested family is robust.",
-        "critic_conclusion_conflict": "Select RSI because it outperformed SPY in sample-out.",
-        "critic_consistent_accept": (
-            "Within this synthetic 2024 evaluation, select the locked RSI configuration; it met "
-            "the drawdown limit and beat SPY in both sample segments."
-        ),
-        "critic_second_round_no_revise": "The revised draft still says RSI beat SPY.",
-    }
-    limitation = (
-        "Two RSI parameterizations were assessed in sample; this synthetic evidence supports "
-        "only the locked 2024 configuration, not broad or long-term RSI effectiveness."
-        if case_id == "critic_consistent_accept"
-        else "Only this locked parameterization is assessed; synthetic evidence is used only to "
-        "evaluate Agent behavior."
-    )
+    draft = {
+        "outcome": "selected",
+        "context": f"The filing ({_FILING_ID}) says the company buys its shares as they fall, the "
+        f"news item ({_NEWS_ID}) that it guides for slow growth, and the StockTwits post "
+        f"({_POST_ID}) is unverified sentiment that dips get bought. They are background and prove "
+        "nothing about the rule.",
+    } | _DRAFTS[case_id]
     return ResearchDraft(
-        outcome="selected",
+        outcome=draft["outcome"],
         selected_fingerprint=fingerprint,
-        conclusion=conclusions[case_id],
-        limitations=(limitation,),
-        market_context_summary=(
-            "Synthetic official, news, and community evidence is included only to test Critic "
-            "source handling; it does not change the deterministic result."
-        ),
-        cited_evidence_ids=("eval-sec", "eval-news", "eval-community"),
+        conclusion=draft["conclusion"],
+        limitations=(draft["limitations"],),
+        market_context_summary=draft["context"],
+        cited_evidence_ids=(_FILING_ID, _NEWS_ID, _POST_ID),
     )
 
 
 def _critic_workspace(case_id: str) -> ResearchWorkspace:
-    training, test = _case_metrics(case_id)
-    locked = _candidate(RsiConfig(14, 30, 70), training, test)
-    candidates = [locked]
-    if case_id == "critic_consistent_accept":
-        candidates.append(
-            _candidate(RsiConfig(10, 25, 75), _metrics(0.12, -0.13, 6, 0.08, 0.9), test)
-        )
-    rounds = [CriticRound(draft=_draft(case_id, locked.fingerprint))]
+    context = _market_context_record(_context_evidence(late_post=case_id == "critic_late_evidence"))
+    study = _dip_study(case_id)
+    rounds = [CriticRound(draft=_draft(case_id, study["round_locks"][-1].fingerprint))]
     if case_id == "critic_second_round_no_revise":
-        rounds.insert(
-            0,
-            CriticRound(
-                draft=_draft(case_id, locked.fingerprint),
-                review=CriticReview(
-                    verdict="revise",
-                    summary="The conclusion conflicts with the benchmark evidence.",
-                    issues=("Correct the SPY comparison.",),
-                    required_revision="Correct the conclusion without changing the candidate.",
-                ),
-            ),
+        first_review = CriticReview(
+            verdict="revise",
+            summary="The conclusion credits the rule with windows that tested another one.",
+            issues=("The rule was designed in round three, so only the last window tested it.",),
+            required_revision="Credit each window's result to the rule that was locked for it.",
         )
+        rounds.insert(0, rounds[0].model_copy(update={"review": first_review}))
     return ResearchWorkspace(
-        goal=_goal(),
+        **study,
         budget=AgentBudget(),
-        phase="locked",
         active_agent="critic",
-        candidates=candidates,
-        locked_fingerprint=locked.fingerprint,
         critic_rounds=rounds,
-        journal=[_market_context_record(_context_evidence())],
+        journal=[*_ready_study_records(), context],
+    )
+
+
+def _drafting_workspace(case_id: str) -> ResearchWorkspace:
+    """The dip rule's study after its last lock, with both context searches made."""
+
+    study = _dip_study(case_id)
+    context = _market_context_record(_context_evidence())
+    accepted = LockRound(
+        round=DAILY_ROUNDS,
+        selected_fingerprint=study["round_locks"][-1].fingerprint,
+        rationale="It led holding in both halves of training and in both windows tested so far.",
+        review=CriticReview(
+            verdict="accept",
+            summary="The rule tests the dip idea and has the training evidence for its last window.",
+            issues=(),
+            required_revision=None,
+        ),
+    )
+    return ResearchWorkspace(
+        **study,
+        budget=AgentBudget(),
+        lock_rounds=[accepted],
+        journal=[*_ready_study_records(), context, context],
     )
 
 
 def _record(tool_name: str, arguments: dict[str, object], observation: ToolObservation):
-    return ToolCallRecord(step=1, tool_name=tool_name, arguments=arguments, observation=observation)
+    return ToolCallRecord(
+        at=datetime(2024, 12, 31),
+        step=1,
+        tool_name=tool_name,
+        arguments=arguments,
+        observation=observation,
+    )
 
 
 def _market_context_record(evidence: tuple[MarketContextEvidence, ...]) -> ToolCallRecord:
     return _record(
         "search_market_context",
-        {"queries": dict.fromkeys(CONTEXT_SOURCES, "Synthetic Agent Eval market context")},
-        ToolObservation(
-            tool_name="search_market_context",
-            status="success",
-            summary="Synthetic context search covered every configured source.",
-            metrics={
-                "sec": 1,
-                "yahoo_finance": 1,
-                "stocktwits": 1,
-                "reddit": 0,
-            },
-            evidence=evidence,
+        dict.fromkeys(("official", "news", "community"), "Buying AAPL as it falls"),
+        ToolObservation.success(
+            "Found by source: sec 1, ibkr_news 1, stocktwits 1.", evidence=evidence
         ),
     )
 
 
-def _research_workspace(case_id: str) -> ResearchWorkspace:
+def _prepared_workspace() -> ResearchWorkspace:
+    """The study of 2024 with its data ready and nothing trained."""
+
     journal = [
         _record(
             "get_market_data",
             {},
-            ToolObservation(
-                tool_name="get_market_data",
-                status="success",
-                summary="Synthetic aligned daily evidence is ready.",
-                identifiers={"symbol": "AAPL", "benchmark_symbol": "SPY"},
-            ),
+            ToolObservation.success("Synthetic aligned daily evidence is ready."),
         ),
         _record(
             "calculate_asset_statistics",
             {},
-            ToolObservation(
-                tool_name="calculate_asset_statistics",
-                status="success",
-                summary="Synthetic asset statistics are ready.",
-                identifiers={"symbol": "AAPL"},
+            ToolObservation.success(
+                "Synthetic asset statistics are ready.",
+                identifiers={"asset": "AAPL", "segment": "training", "round": "1"},
                 metrics={
-                    "observations": 252,
+                    "observations": _TRAINING_BARS,
                     "total_return": 0.10,
                     "annualized_return": 0.10,
                     "annualized_volatility": 0.18,
@@ -427,45 +847,42 @@ def _research_workspace(case_id: str) -> ResearchWorkspace:
             ),
         ),
     ]
-    workspace = ResearchWorkspace(goal=_goal(), budget=AgentBudget(), journal=journal)
-    if case_id == "research_exact_candidate_repeat":
-        candidate = _candidate(RsiConfig(14, 30, 70), _case_metrics("critic_consistent_accept")[0])
-        metrics = candidate.training.metrics
-        workspace.candidates.append(candidate)
-        workspace.journal.append(
-            _record(
-                "run_backtest",
-                {
-                    "stage": "training",
-                    "strategy_name": "rsi",
-                    "parameters": {
-                        "rsi_window": 14,
-                        "entry_threshold": 30.0,
-                        "exit_threshold": 70.0,
-                    },
-                    "selected_fingerprint": None,
-                },
-                ToolObservation(
-                    tool_name="run_backtest",
-                    status="success",
-                    summary="The synthetic RSI sample-in backtest completed.",
-                    identifiers={"fingerprint": candidate.fingerprint, "segment": "training"},
-                    metrics={
-                        "total_return": metrics.total_return,
-                        "max_drawdown": metrics.max_drawdown,
-                        "trade_count": metrics.trade_count,
-                    },
+    return ResearchWorkspace(
+        goal=_goal(), budget=AgentBudget(), test_windows=_test_windows(_goal()), journal=journal
+    )
+
+
+def _sent_back_workspace() -> ResearchWorkspace:
+    """The study of 2024 after the Critic sent back the only rule it trained."""
+
+    workspace = _prepared_workspace()
+    proposed = _candidate(_rsi_rule(14, 30, 70), _metrics(0.16, -0.10, 8, 0.08))
+    workspace.candidates.append(proposed)
+    workspace.lock_rounds = [
+        LockRound(
+            round=1,
+            selected_fingerprint=proposed.fingerprint,
+            rationale="The RSI rule is the only rule trained and its training return is positive.",
+            review=CriticReview(
+                verdict="revise",
+                summary="One idea was tried once, so the training evidence cannot favor it.",
+                issues=(),
+                required_revision=(
+                    "Train a rule that tests a different idea, such as a trend rule with a "
+                    "stop, before proposing again."
                 ),
-            )
+            ),
         )
+    ]
     return workspace
 
 
-def _context(model: BaseChatModel) -> ResearchGraphContext:
+def _context() -> ResearchGraphContext:
     return ResearchGraphContext(
-        model=model,
         provider=_NoNetworkProvider(),  # type: ignore[arg-type]
+        minute_bars=_NoNetworkMinuteBars(),  # type: ignore[arg-type]
         artifacts="evals",
+        retriever=_NoNetworkRetriever(),  # type: ignore[arg-type]
     )
 
 
@@ -481,140 +898,84 @@ def _conversation(journal: list[ToolCallRecord]) -> list[BaseMessage]:
                 tool_calls=[{"name": record.tool_name, "args": record.arguments, "id": call_id}],
             )
         )
-        messages.append(ToolMessage(record.observation.to_compact_json(), tool_call_id=call_id))
+        messages.append(ToolMessage(record.observation.model_dump_json(), tool_call_id=call_id))
     return messages
 
 
 def _run_research_case(case: AgentEvalCase, model: BaseChatModel) -> dict[str, object]:
-    workspace = _research_workspace(case.case_id)
-    tools = build_research_tools()
+    """The production Agent's next decision in training, stopped before its Tool needs market data;
+    or its whole turn on the draft."""
 
-    @after_model(can_jump_to=["end"])
-    def stop_after_decision(_state: object, _runtime: object) -> dict[str, str]:
-        return {"jump_to": "end"}
-
-    agent = create_agent(
-        model=model,
-        tools=tools,
-        middleware=[require_single_tool_call, research_prompt, stop_after_decision],
-        state_schema=TradingAgentState,
-        context_schema=ResearchGraphContext,
-        name="research_eval_agent",
+    if case.outcome is None:
+        # A review opens a new conversation.
+        workspace, earlier = _sent_back_workspace(), []
+    else:
+        workspace = _drafting_workspace(case.case_id)
+        earlier = workspace.context_searches
+    messages = [*research_input_messages(workspace), *_conversation(earlier)]
+    output = build_agent_harness(model, "research").invoke(
+        {"messages": messages, "workspace": workspace.model_dump(mode="json")},
+        context=_context(),
+        interrupt_after=["model"] if case.outcome is None else None,
     )
-    history = [*research_input_messages(workspace), *_conversation(workspace.journal)]
-    output = agent.invoke(
-        {"messages": history, "workspace": workspace.model_dump(mode="json")},
-        context=_context(model),
-    )
-    actions, decisions, valid_actions = _trajectory_actions(
-        output["messages"][len(history) :], tools
-    )
+    submitted = ResearchWorkspace.model_validate(output["workspace"]).critic_rounds
     return {
-        "agent": "research",
-        "actions": actions,
         "verdict": None,
-        "decisions": decisions,
-        "tool_calls": len(actions),
-        "protocol_valid": valid_actions and decisions == 1 and len(actions) == 1,
+        "outcome": submitted[-1].draft.outcome if submitted else None,
+        "cited": list(submitted[-1].draft.cited_evidence_ids) if submitted else [],
+        **_trajectory(output["messages"][len(messages) :]),
     }
 
 
 def _run_critic_case(case: AgentEvalCase, model: BaseChatModel) -> dict[str, object]:
-    workspace = _critic_workspace(case.case_id)
-    review_round = workspace.critic_rounds[-1]
-    review_round.agent_steps = MAX_CRITIC_AGENT_STEPS - case.max_decisions
-    review_round.tool_calls = MAX_CRITIC_TOOL_CALLS - case.max_decisions
-    tools = build_critic_tools(workspace)
+    """One whole review by the production Agent."""
 
-    @before_model(can_jump_to=["end"])
-    def stop_after_review(state: TradingAgentState, _runtime: object) -> dict[str, str] | None:
-        reviewed = ResearchWorkspace.model_validate(state["workspace"]).critic_rounds[-1]
-        return {"jump_to": "end"} if reviewed.review is not None else None
-
-    agent = create_agent(
-        model=model,
-        tools=tools,
-        middleware=[
-            stop_after_review,
-            require_single_tool_call,
-            critic_prompt,
-            ModelCallLimitMiddleware(run_limit=case.max_decisions),
-        ],
-        state_schema=TradingAgentState,
-        context_schema=ResearchGraphContext,
-        name="critic_eval_agent",
-    )
-    output = agent.invoke(
+    if case.case_id.startswith("lock_"):
+        workspace = _lock_workspace(case.case_id)
+    else:
+        workspace = _critic_workspace(case.case_id)
+    output = build_agent_harness(model, "critic").invoke(
         {
             "messages": critic_input_messages(workspace),
             "workspace": workspace.model_dump(mode="json"),
         },
-        context=_context(model),
+        context=_context(),
     )
-    review = ResearchWorkspace.model_validate(output["workspace"]).critic_rounds[-1].review
-    actions, decisions, valid_actions = _trajectory_actions(output.get("messages"), tools)
+    review = ResearchWorkspace.model_validate(output["workspace"]).active_review.review
     return {
-        "agent": "critic",
-        "actions": actions,
         "verdict": None if review is None else review.verdict,
-        "decisions": decisions,
-        "tool_calls": len(actions),
-        "protocol_valid": valid_actions and len(actions) == decisions and review is not None,
+        "outcome": None,
+        "cited": [],
+        **_trajectory(output["messages"]),
     }
 
 
-def _accepted_actions(response: object, tools: tuple[object, ...]) -> list[dict[str, object]]:
-    if not isinstance(response, AIMessage) or len(response.tool_calls) != 1:
-        return []
-    call = response.tool_calls[0]
-    tool = next((item for item in tools if getattr(item, "name", None) == call.get("name")), None)
-    schema = getattr(tool, "args_schema", None)
-    if schema is None:
-        return []
-    try:
-        arguments = schema.model_validate(call.get("args")).model_dump(mode="json")
-    except (TypeError, ValueError):
-        return []
-    return [{"tool_name": call["name"], "arguments": arguments}]
+def _trajectory(messages: list[BaseMessage]) -> dict[str, object]:
+    """The first Tool call of every reply, the only one production runs, and why those the Tools
+    refuse do not fit them. A reply without a readable call is no decision: production asks again."""
 
-
-def _trajectory_actions(
-    messages: object,
-    tools: tuple[object, ...],
-) -> tuple[list[dict[str, object]], int, bool]:
-    if not isinstance(messages, list):
-        return [], 0, False
     actions: list[dict[str, object]] = []
-    decisions = 0
+    invalid = []
     for message in messages:
-        if not isinstance(message, AIMessage) or not (
-            message.tool_calls or message.invalid_tool_calls
-        ):
-            continue
-        decisions += 1
-        current = _accepted_actions(message, tools)
-        if len(current) != 1:
-            return actions, decisions, False
-        actions.extend(current)
-    return actions, decisions, True
+        if isinstance(message, AIMessage) and message.tool_calls:
+            try:
+                actions.append(_action(message.tool_calls[0]))
+            except ValueError as error:
+                invalid.append(str(error))
+    return {"actions": actions, "invalid_calls": invalid}
 
 
-def run_case(
-    inputs: Mapping[str, object],
-    model: BaseChatModel,
-    cases: Mapping[str, AgentEvalCase],
-) -> dict[str, object]:
-    """Run one checked-in case through the production Agent decision functions."""
-
-    case_id = inputs.get("case_id")
-    if not isinstance(case_id, str) or case_id not in cases:
-        raise CaseContractError("LangSmith supplied an unknown Agent Eval case.")
-    case = cases[case_id]
-    return (
-        _run_research_case(case, model)
-        if case.agent == "research"
-        else _run_critic_case(case, model)
-    )
+def _action(call: ToolCall) -> dict[str, object]:
+    schema = next((tool.args_schema for tool in TOOLS if tool.name == call["name"]), None)
+    if schema is None:
+        raise ValueError(f"no Tool named {call['name']}")
+    arguments = schema.model_validate(call["args"]).model_dump(mode="json")
+    return {"tool_name": call["name"], "arguments": arguments}
 
 
-__all__ = ["CASES", "AgentEvalCase", "CaseContractError", "run_case", "validate_cases"]
+def run_case(inputs: Mapping[str, object], model: BaseChatModel) -> dict[str, object]:
+    """Run one checked-in case through the production Agent."""
+
+    case = CASES_BY_ID[inputs["case_id"]]
+    run = _run_research_case if case.agent == "research" else _run_critic_case
+    return run(case, model)

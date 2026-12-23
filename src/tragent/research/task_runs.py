@@ -57,43 +57,47 @@ def claim_run(redis: Redis, thread_id: str, *, user_id: int, limit: int) -> Clai
 
 
 def mark_running(redis: Redis, thread_id: str, *, user_id: int) -> None:
-    redis.set(run_key(thread_id), "running", ex=_RUNNING_SECONDS)
-    _extend_slot(redis, thread_id, user_id)
+    with redis.pipeline() as pipe:
+        pipe.set(run_key(thread_id), "running", ex=_RUNNING_SECONDS)
+        _extend_slot(pipe, thread_id, user_id)
+        pipe.execute()
 
 
 def publish(redis: Redis, thread_id: str, event: str, data: str, *, user_id: int) -> None:
     """Send one SSE-ready event to live subscribers and keep the running marker fresh."""
 
-    redis.expire(run_key(thread_id), _RUNNING_SECONDS)
-    _extend_slot(redis, thread_id, user_id)
-    redis.publish(events_channel(thread_id), f"{event}\n{data}")
+    with redis.pipeline() as pipe:
+        pipe.expire(run_key(thread_id), _RUNNING_SECONDS)
+        _extend_slot(pipe, thread_id, user_id)
+        pipe.publish(events_channel(thread_id), f"{event}\n{data}")
+        pipe.execute()
 
 
 def finish_run(redis: Redis, thread_id: str, *, user_id: int) -> None:
     """Clear the marker and free the slot, then tell subscribers to read the final checkpoint."""
 
-    redis.delete(run_key(thread_id))
-    redis.zrem(user_runs_key(user_id), thread_id)
-    redis.publish(events_channel(thread_id), "done\n{}")
+    with redis.pipeline() as pipe:
+        pipe.delete(run_key(thread_id))
+        pipe.zrem(user_runs_key(user_id), thread_id)
+        pipe.publish(events_channel(thread_id), "done\n{}")
+        pipe.execute()
 
 
 def run_state(redis: Redis, thread_id: str) -> RunState | None:
     return redis.get(run_key(thread_id))  # type: ignore[return-value]
 
 
+def run_states(redis: Redis, thread_ids: list[str]) -> list[RunState | None]:
+    """Each task's run marker, read in one round trip."""
+
+    return redis.mget([run_key(thread_id) for thread_id in thread_ids]) if thread_ids else []  # type: ignore[return-value]
+
+
+def active_runs(redis: Redis, user_id: int) -> int:
+    """How many of the user's tasks are queued or running, leaving out slots a lost worker held."""
+
+    return redis.zcount(user_runs_key(user_id), time(), "+inf")  # type: ignore[return-value]
+
+
 def _extend_slot(redis: Redis, thread_id: str, user_id: int) -> None:
     redis.zadd(user_runs_key(user_id), {thread_id: time() + _RUNNING_SECONDS}, xx=True)
-
-
-__all__ = [
-    "Claim",
-    "RunState",
-    "claim_run",
-    "events_channel",
-    "finish_run",
-    "mark_running",
-    "publish",
-    "run_key",
-    "run_state",
-    "user_runs_key",
-]

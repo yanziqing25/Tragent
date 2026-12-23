@@ -8,13 +8,15 @@ const VARIANT = {
   outline: 'border border-border bg-background text-foreground hover:bg-muted',
   ghost: 'text-muted-foreground hover:bg-muted hover:text-foreground',
   danger: 'text-destructive hover:bg-destructive-soft',
+  'danger-outline':
+    'border border-destructive/30 bg-background text-destructive hover:bg-destructive-soft',
+  destructive: 'bg-destructive text-background hover:bg-destructive/90',
 } as const
 
 const SIZE = {
   default: 'h-9 px-4',
-  sm: 'h-8 px-3 text-[13px]',
+  sm: 'h-8 px-3 text-small',
   lg: 'h-10 px-5',
-  icon: 'size-9',
   'icon-sm': 'size-7 [&_svg]:size-3.5',
 } as const
 

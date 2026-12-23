@@ -1,282 +1,172 @@
-"""Terminal Research Agent results and report generation."""
+"""The end of a research run: its result and its report.
+
+Every confirmed study ends with a report. The object store failing to take it stops the run where
+it stands, so the task can be resumed once the store is back.
+"""
 
 from __future__ import annotations
 
-from dataclasses import asdict
 from typing import Literal
 
-from tragent.quant import FinalEvaluation, TrainingEvaluation
-from tragent.quant import run_final_evaluation as quant_run_final_evaluation
-from tragent.quant import run_training_evaluation as quant_run_training_evaluation
+from pandas import Series
+
+from tragent.quant.backtest import run_training, run_walk_forward, run_window_test
+from tragent.quant.models import RuleConfig, SegmentBacktestResult
 from tragent.research.agent.models import (
-    BudgetUsage,
-    MarketContextEvidence,
+    ResearchDraft,
     ResearchResult,
     ResearchStatus,
-    safe_warnings,
+    StopReason,
 )
-from tragent.research.agent.workspace import (
-    ResearchWorkspace,
-    add_runtime_warning,
-    set_fatal,
-)
+from tragent.research.agent.workspace import CandidateRecord, ResearchWorkspace
 from tragent.research.reporting import (
-    CriticReviewReport,
-    ReportInput,
-    generate_report,
+    ReportCandidate,
+    ReportCandidateSegment,
+    ReportLockReview,
+    ReportReferenceSegment,
+    ReportRound,
+    ReportWalkForward,
+    ResearchReportView,
+    save_report,
 )
 
 
-def finalize_critic_review(workspace: ResearchWorkspace) -> ResearchResult:
-    """Generate the formal terminal result after a final Critic verdict."""
+def finalize_critic_review(workspace: ResearchWorkspace) -> None:
+    """Finish the run the Critic accepted or rejected, with its report."""
 
-    if (
-        workspace.active_agent != "critic"
-        or not workspace.critic_rounds
-        or workspace.critic_rounds[-1].review is None
-    ):
-        raise ValueError("formal finalization requires the active Critic verdict")
-    review_round = workspace.critic_rounds[-1]
-    review = review_round.review
-    assert review is not None
-    if review.verdict == "revise":
-        raise ValueError("a revise verdict is not terminal")
-
-    draft = review_round.draft
-    locked = workspace.locked_fingerprint
-    if locked is None or draft.selected_fingerprint != locked:
-        raise ValueError("the reviewed draft does not match the frozen fingerprint")
-    status: ResearchStatus = draft.outcome if review.verdict == "accept" else "critic_rejected"
-    selected_fingerprint = locked if status == "selected" else None
-    stop_reason = (
-        None
-        if status == "selected"
-        else (
-            "No strategy was selected after independent Critic review."
-            if status == "no_strategy"
-            else "The independent Critic rejected the submitted research conclusion."
-        )
+    reviewed = workspace.critic_rounds[-1]
+    status: ResearchStatus = (
+        reviewed.draft.outcome if reviewed.review.verdict == "accept" else "critic_rejected"
     )
-    retrieved = workspace.retrieved_evidence
-    try:
-        _write_report(
-            workspace,
-            selected_fingerprint=selected_fingerprint,
-            stop_reason=stop_reason,
-            limitations=draft.limitations,
-            market_context_summary=draft.market_context_summary,
-            market_context_sources=tuple(
-                retrieved[evidence_id]
-                for evidence_id in draft.cited_evidence_ids
-                if evidence_id in retrieved
-            ),
-        )
-    except OSError:
-        add_runtime_warning(workspace, "Report artifacts could not be written.")
-        set_fatal(workspace, "Report generation failed.")
-        return _finish_terminal(
-            workspace,
-            status="failed",
-            stop_reason="Report generation failed.",
-            attempt_report=False,
-        )
-
-    final = workspace.candidate(locked)
-    assert final is not None and final.test is not None
-    result = ResearchResult(
-        status=status,
-        selected_fingerprint=selected_fingerprint,
-        evaluated_fingerprint=locked,
-        training_metrics=asdict(final.training.metrics),
-        test_metrics=asdict(final.test.metrics),
-        conclusion=draft.conclusion,
-        stop_reason=stop_reason,
-        warnings=_collect_result_warnings(workspace),
-        limitations=draft.limitations,
-        budget_usage=_budget_usage(workspace),
-    )
-
-    workspace.result = result
-    workspace.phase = "completed"
-    workspace.active_agent = None
-    return result
+    stop_reason = None if status == "selected" else status
+    _finish(workspace, ResearchResult(status=status, stop_reason=stop_reason), reviewed.draft)
 
 
-def finish_failed(workspace: ResearchWorkspace, stop_reason: str) -> ResearchResult:
-    """Finish a run that encountered a fatal error."""
-
-    return _finish_terminal(
-        workspace,
-        status="failed",
-        stop_reason=stop_reason,
-        attempt_report=True,
-    )
-
-
-def finish_budget_exhausted(workspace: ResearchWorkspace, stop_reason: str) -> ResearchResult:
-    """Finish a run that exhausted its Agent budget."""
-
-    return _finish_terminal(
-        workspace,
-        status="budget_exhausted",
-        stop_reason=stop_reason,
-        attempt_report=True,
-    )
-
-
-def _finish_terminal(
+def finish_stopped(
     workspace: ResearchWorkspace,
-    *,
     status: Literal["failed", "budget_exhausted"],
-    stop_reason: str,
-    attempt_report: bool,
-) -> ResearchResult:
-    if workspace.phase == "completed" and workspace.result is not None:
-        return workspace.result
-    safe_reason = (stop_reason.strip() or "The research run stopped safely.")[:2_000]
-    if attempt_report:
-        try:
-            _write_report(
-                workspace,
-                selected_fingerprint=None,
-                stop_reason=safe_reason,
-                limitations=(),
-            )
-        except OSError:
-            add_runtime_warning(workspace, "Report artifacts could not be written.")
-    evaluated = workspace.candidate(workspace.locked_fingerprint)
-    training_metrics: dict[str, int | float | None] = {}
-    test_metrics: dict[str, int | float | None] = {}
-    if evaluated is not None and evaluated.test is not None:
-        training_metrics = asdict(evaluated.training.metrics)
-        test_metrics = asdict(evaluated.test.metrics)
-    result = ResearchResult(
-        status=status,
-        evaluated_fingerprint=workspace.locked_fingerprint,
-        training_metrics=training_metrics,
-        test_metrics=test_metrics,
-        conclusion="The research run stopped safely without selecting a strategy.",
-        stop_reason=safe_reason,
-        warnings=_collect_result_warnings(workspace),
-        budget_usage=_budget_usage(workspace),
-    )
-    workspace.result = result
-    workspace.phase = "completed"
-    workspace.active_agent = None
-    return result
-
-
-def _write_report(
-    workspace: ResearchWorkspace,
-    *,
-    selected_fingerprint: str | None,
-    stop_reason: str | None,
-    limitations: tuple[str, ...],
-    market_context_summary: str | None = None,
-    market_context_sources: tuple[MarketContextEvidence, ...] = (),
+    stop_reason: StopReason,
 ) -> None:
-    generate_report(
-        _report_input(
-            workspace,
-            selected_fingerprint=selected_fingerprint,
-            stop_reason=stop_reason,
-            limitations=limitations,
-            market_context_summary=market_context_summary,
-            market_context_sources=market_context_sources,
-        )
-    )
+    """Finish a run that could not load its data or ran out of budget, with what it reached."""
+
+    _finish(workspace, ResearchResult(status=status, stop_reason=stop_reason), None)
 
 
-def _report_input(
-    workspace: ResearchWorkspace,
-    *,
-    selected_fingerprint: str | None,
-    stop_reason: str | None,
-    limitations: tuple[str, ...],
-    market_context_summary: str | None = None,
-    market_context_sources: tuple[MarketContextEvidence, ...] = (),
-) -> ReportInput:
-    final_evaluations, training_evaluations = _replay_evaluations(workspace)
-    return ReportInput(
-        research_objective=workspace.goal.objective,
-        symbol=workspace.goal.symbol,
-        benchmark_symbol=workspace.goal.benchmark_symbol,
-        bar_interval=workspace.goal.bar_interval,
-        final_evaluations=final_evaluations,
-        training_evaluations=training_evaluations,
-        artifacts=workspace.artifacts,
-        selected_fingerprint=selected_fingerprint,
-        stop_reason=stop_reason,
-        limitations=limitations,
-        runtime_warnings=tuple(workspace.runtime_warnings),
-        critic_reviews=tuple(
-            CriticReviewReport(
-                verdict=review.verdict,
-                summary=review.summary,
-                issues=review.issues,
-                required_revision=review.required_revision,
-            )
-            for review_round in workspace.critic_rounds
-            if (review := review_round.review) is not None
+def _finish(
+    workspace: ResearchWorkspace, result: ResearchResult, draft: ResearchDraft | None
+) -> None:
+    save_report(workspace.context.artifacts, _report(workspace, result, draft))
+    workspace.result = result
+    workspace.active_agent = None
+
+
+def _report(
+    workspace: ResearchWorkspace, result: ResearchResult, draft: ResearchDraft | None
+) -> ResearchReportView:
+    goal, locked = workspace.goal, workspace.locked_fingerprint
+    evidence = workspace.retrieved_evidence
+    replays = [(candidate, _replay(workspace, candidate)) for candidate in workspace.candidates]
+    return ResearchReportView(
+        symbol=goal.symbol,
+        benchmark_symbol=goal.benchmark_symbol,
+        bar_interval=goal.bar_interval,
+        direction=goal.direction,
+        costs=goal.costs,
+        avoid_earnings=goal.avoid_earnings,
+        avoid_fed_decisions=goal.avoid_fed_decisions,
+        selected_candidate_id=locked if result.status == "selected" else None,
+        locked_candidate_id=locked,
+        walk_forward=_walk_forward(workspace) if locked else None,
+        # Every candidate is held beside the same asset and benchmark.
+        references=tuple(_reference(segment) for segment in replays[0][1]) if locked else (),
+        candidates=tuple(_candidate(candidate, segments) for candidate, segments in replays),
+        warnings=workspace.aligned_data.warnings if workspace.test_windows else (),
+        limitations=draft.limitations if draft else (),
+        lock_reviews=tuple(
+            ReportLockReview(round=item.round, review=item.review)
+            for item in workspace.lock_rounds
+            if item.review
         ),
-        critic_review_status=_critic_report_status(workspace),
-        market_context_summary=market_context_summary,
-        market_context_sources=tuple(market_context_sources),
+        critic_reviews=tuple(item.review for item in workspace.critic_rounds if item.review),
+        market_context_summary=draft.market_context_summary if draft else None,
+        market_context_sources=tuple(evidence[key] for key in draft.cited_evidence_ids)
+        if draft
+        else (),
     )
 
 
-def _replay_evaluations(
-    workspace: ResearchWorkspace,
-) -> tuple[dict[str, FinalEvaluation], dict[str, TrainingEvaluation]]:
-    """Recompute the full series the report needs from the frozen data and configs."""
+def _replay(
+    workspace: ResearchWorkspace, candidate: CandidateRecord
+) -> tuple[SegmentBacktestResult, ...]:
+    """The full series behind a candidate's figures: its training, and once the last round is
+    locked, that round's window."""
 
-    data = workspace.aligned_data
-    if data is None:
-        return {}, {}
     goal = workspace.goal
+    study = {"round": workspace.round, "costs": goal.costs, "direction": goal.direction}
+    training = run_training(workspace.aligned_data, candidate.config, **study)
+    if workspace.walk_forward is None:
+        return (training,)
+    return training, run_window_test(workspace.aligned_data, candidate.config, **study)
 
-    def replay(evaluate):
-        return {
-            candidate.fingerprint: evaluate(
-                data, candidate.config, costs=goal.costs, position_tranches=goal.position_tranches
+
+def _walk_forward(workspace: ResearchWorkspace) -> ReportWalkForward:
+    goal, locks = workspace.goal, workspace.round_locks
+    segment = run_walk_forward(
+        workspace.aligned_data,
+        [workspace.candidate(lock.fingerprint).config for lock in locks],
+        costs=goal.costs,
+        direction=goal.direction,
+    )
+    return ReportWalkForward(
+        rounds=tuple(
+            ReportRound(
+                round=lock.round,
+                candidate_id=lock.fingerprint,
+                start=window.start,
+                end=window.end,
+                metrics=lock.test.metrics,
             )
-            for candidate in workspace.candidates
-        }
-
-    if workspace.final_batch_completed:
-        return replay(quant_run_final_evaluation), {}
-    return {}, replay(quant_run_training_evaluation)
-
-
-def _critic_report_status(
-    workspace: ResearchWorkspace,
-) -> Literal["not_started", "incomplete", "revision_requested", "accepted", "rejected"]:
-    if not workspace.critic_rounds:
-        return "not_started"
-    review = workspace.critic_rounds[-1].review
-    if review is None:
-        return "incomplete"
-    return {
-        "accept": "accepted",
-        "revise": "revision_requested",
-        "reject": "rejected",
-    }[review.verdict]
-
-
-def _budget_usage(workspace: ResearchWorkspace) -> BudgetUsage:
-    return BudgetUsage(
-        agent_steps=workspace.agent_steps,
-        tool_calls=workspace.tool_calls,
-        training_backtests=workspace.training_backtests,
+            for lock, window in zip(locks, workspace.test_windows, strict=True)
+        ),
+        reference=_reference(segment),
+        equity=_values(segment.equity_curve),
+        metrics=segment.metrics,
+        trades=segment.trades,
+        mean_exposure=segment.mean_exposure,
     )
 
 
-def _collect_result_warnings(workspace: ResearchWorkspace) -> tuple[str, ...]:
-    collected = list(workspace.runtime_warnings)
-    for candidate in workspace.candidates:
-        if candidate.test is not None:
-            collected.extend(candidate.test.warnings)
-    return safe_warnings(collected)
+def _candidate(
+    candidate: CandidateRecord, segments: tuple[SegmentBacktestResult, ...]
+) -> ReportCandidate:
+    config = candidate.config
+    return ReportCandidate(
+        id=candidate.fingerprint,
+        strategy_name=candidate.strategy_name,
+        rule=config if isinstance(config, RuleConfig) else None,
+        hypothesis=candidate.hypothesis,
+        segments=tuple(
+            ReportCandidateSegment(
+                segment=segment.segment,
+                equity=_values(segment.equity_curve),
+                metrics=segment.metrics,
+                trades=segment.trades,
+                mean_exposure=segment.mean_exposure,
+            )
+            for segment in segments
+        ),
+    )
 
 
-__all__ = ["finalize_critic_review", "finish_budget_exhausted", "finish_failed"]
+def _reference(segment: SegmentBacktestResult) -> ReportReferenceSegment:
+    benchmark = segment.benchmark_equity_curve
+    return ReportReferenceSegment(
+        segment=segment.segment,
+        timestamps=tuple(segment.asset_buy_and_hold_equity_curve.index),
+        asset_equity=_values(segment.asset_buy_and_hold_equity_curve),
+        benchmark_equity=None if benchmark is None else _values(benchmark),
+    )
+
+
+def _values(series: Series) -> tuple[float, ...]:
+    return tuple(series.tolist())

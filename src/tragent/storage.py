@@ -10,9 +10,9 @@ from functools import cache
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from pydantic import AnyHttpUrl
 
-from tragent.config import load_settings
+from tragent.config import Settings, load_settings
 
 
 def put(
@@ -36,23 +36,12 @@ def get(key: str) -> bytes:
     return client.get_object(Bucket=bucket, Key=key)["Body"].read()
 
 
-def exists(key: str) -> bool:
-    client, bucket = _bucket()
-    try:
-        client.head_object(Bucket=bucket, Key=key)
-    except ClientError as error:
-        if error.response["Error"]["Code"] == "404":
-            return False
-        raise
-    return True
-
-
-def download_url(key: str, seconds: int = 600) -> str:
-    """A link that downloads the object straight from the store, without passing through the API."""
+def download_url(key: str) -> str:
+    """A ten-minute link that downloads the object straight from the store, not through the API."""
 
     _client, bucket = _bucket()
     return _signer().generate_presigned_url(
-        "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=seconds
+        "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=600
     )
 
 
@@ -61,7 +50,7 @@ def _bucket() -> tuple[object, str]:
     """The process's one client, with its bucket created on first use."""
 
     settings = load_settings()
-    client = _client(str(settings.s3_endpoint_url))
+    client = _client(settings, settings.s3_endpoint_url)
     try:
         client.create_bucket(Bucket=settings.s3_bucket)
     except client.exceptions.BucketAlreadyOwnedByYou:
@@ -74,20 +63,16 @@ def _signer() -> object:
     """A client that signs links for the address browsers use, which a proxy may change."""
 
     settings = load_settings()
-    return _client(str(settings.s3_public_url or settings.s3_endpoint_url))
+    return _client(settings, settings.s3_public_url or settings.s3_endpoint_url)
 
 
-def _client(endpoint_url: str) -> object:
-    settings = load_settings()
+def _client(settings: Settings, endpoint_url: AnyHttpUrl) -> object:
     return boto3.client(
         "s3",
-        endpoint_url=endpoint_url,
+        endpoint_url=str(endpoint_url),
         aws_access_key_id=settings.s3_access_key,
         aws_secret_access_key=settings.s3_secret_key.get_secret_value(),
         region_name="us-east-1",
         # The bucket stays in the path, which is what the proxy routes on.
         config=Config(s3={"addressing_style": "path"}),
     )
-
-
-__all__ = ["download_url", "exists", "get", "put"]

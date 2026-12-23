@@ -6,167 +6,219 @@ from dataclasses import asdict
 
 from langchain_core.messages import BaseMessage, HumanMessage
 
+from tragent.quant import rules
+from tragent.quant.models import INTRADAY_RSI_STRATEGIES
 from tragent.research.agent.models import ResearchGoal
 from tragent.research.agent.workspace import (
     CandidateRecord,
     ResearchWorkspace,
-    ToolCallRecord,
     canonical_json,
+    research_budget,
 )
 
-SYSTEM_PROMPT = """You are the Research Agent in a two-Agent long-only US-equity study.
-Choose exactly one tool call per turn, using the confirmed goal, your earlier observations, and the
-authoritative_current_state refreshed below before every turn to decide the next action and
-parameters. Obtain factual results through tools; financial metrics are
-authoritative tool outputs.
+_EXECUTION = """A signal on a completed bar sets the whole account's target weight at the next open, and
+only the goal's direction is ever traded. A rule holds a side from its entry condition until its exit
+condition or the other side's entry, and enters again only once the entry condition has cleared. Every
+exit includes a stop on the open position, so a losing trade ends even when no signal does. A long
+earns the dividends, and a short pays them and, for each night held, its share of the yearly borrow
+fee."""
 
-Periods are bars: days for 1d, minutes for 1m. Minute studies use completed XNYS regular sessions,
-independent sample-in/sample-out accounts, session-end liquidation, and Session Buy and Hold.
-Annualized return, volatility, and Sharpe are N/A for 1m. Limit conclusions to the observed window.
+_DAILY_ROUNDS = """The study trains on the first two fifths of its bars. Each of its three rounds locks
+one candidate on training evidence alone, tests it on the next fifth, and adds that window to the
+training bars, on which every candidate so far is then measured again. The walk-forward trades every
+round's locked candidate on its window, in one account."""
 
-The fixed 1m policies intraday_rsi, rsi_price_exit and rsi_vwap_exit take parameters={} and have
-no parameter search. They reset RSI(14,30,70) and VWAP daily, enter one configured capital tranche
-after the first 60 bars, stop entries in the last 30 minutes and cool down five minutes.
-intraday_rsi exits on RSI70; rsi_price_exit locks a VWAP exit for a below-VWAP entry, otherwise
-RSI70; rsi_vwap_exit admits only below-VWAP entries and exits at VWAP. Train the intraday_rsi
-baseline before either variant, then compare returns and exposure.
+_MINUTE_ROUND = """The study reads the bars of regular sessions. It trains on its training sessions, locks
+one candidate, and tests it on the sessions that follow, its walk-forward, in a fresh account. A rule
+may hold overnight; a signal on a session's last bar fills at that bar's close instead of the next
+open. Results compare with holding the symbol over the same minutes, and have no annualized
+figures."""
 
-Reserve calls for final evaluation, context search, draft submission, and a possible Critic revision.
-Stop exploring when evidence is sufficient. Reuse earlier observations and check tested_candidates
-before proposing new parameters; avoid repeating completed work. In 1m studies, train one candidate
-from every allowed family before refining parameters or selecting the final candidate, as the
-remaining budget permits. For other studies, prefer untested requested families unless
-observations justify refinement.
-A candidate's result supports that parameterization;
-family-wide conclusions require adequate exploration.
-When a requested family's only candidate is clearly anomalous (very low trade count, a constraint
-breach, non-positive return, or materially weak peer-relative evidence), try materially different
-parameters before final selection if the family is tunable and the remaining budget covers both
-that trial and reserved work.
-Choose follow-up parameters from the observations; a normal informative result need not be retested.
+_EVENTS = """Every backtest holds nothing over the events the goal avoids: from five minutes before
+the last close ahead of an earnings release until the release, and from 1:55 p.m. ET on a Fed
+decision day to its close. After such an event a rule enters again only on a fresh entry."""
 
-Once training evidence is sufficient, select a tested candidate for final evaluation, obtain market
-context, and finish through submit_research_draft. Both selected and no_strategy conclusions are
-valid when supported by evidence. In market_context_summary, distinguish official disclosures,
-third-party news, and unverified community views. Cite only evidence about this company, and
-assess its relevance, agreement, conflicts, gaps, and confidence; name the supporting evidence IDs
-in it, which become the draft's citations. News and community views provide context, not proof of
-a fact. They may postdate the study end; present those as current background, not as information
-available during the study.
+_FIXED_POLICIES = """The fixed 1m policies trade RSI(14) computed anew each session: a long enters as RSI
+falls below 30, and a short, its mirror, as RSI rises above 70. They start after 60 bars, wait five
+minutes after an exit, open nothing in the last 30 minutes, and end each session flat. intraday_rsi,
+the baseline the others are measured against, exits at the opposite threshold. rsi_price_exit exits a
+long entered below VWAP at VWAP, and any other at the threshold. rsi_vwap_exit enters a long only
+below VWAP, and exits at VWAP."""
 
-Before submitting, check the draft as the Critic will: every number and comparison, including
-"only" or "best" claims, matches an Observation; external views appear only through evidence IDs
-named in the summary; and one candidate's result is not stated as a conclusion about its whole
-family.
+_EVIDENCE = """Judge a rule by its trade count, both halves of its training, and the tests it had not
+seen; one that rarely traded is untested. Every idea and value tried is a trial, and the best of many
+is partly luck. A window is unseen only until its round's test: from then on it is training, and a rule
+designed after it is fitted to it. A study selects its final candidate when the walk-forward beat
+holding the symbol, and neither it nor the candidate's training fell past the goal's drawdown limit;
+otherwise it concludes no_strategy. Figures come from tool results, and conclusions hold for the
+studied period. External evidence weighs by its source, a filing, news, or a community post, and by
+whether it was published after the study."""
 
-When critic_revision is present, address it using the frozen evidence and resubmit the draft."""
+_RULE_LANGUAGE = f"""An expression is a field, a number, or {{"op": name, "args": [...], "window": n}}.
+The fields are {", ".join(rules.FIELDS)}, and the daily closes {" and ".join(rules.MARKET_FIELDS)}, of which a
+minute bar reads the session before. An exit may also read the open position: entry_price, its fill;
+bars_held, since the entry signal; high_since_entry and low_since_entry, the extreme closes since the
+fill; and at_entry of a number, as it stood at the entry signal.
+
+{rules.operator_reference()}
+
+A window includes the current bar and at most {rules.MAX_WINDOW} bars; an expression has at most
+{rules.MAX_DEPTH} levels and {rules.MAX_NODES} nodes. A condition with an unknown input does not hold.
+ts_rank is a percentile rank. count is how many of its conditions hold, and streak how many bars in a
+row one has held. where picks its second argument while its first holds, and its third otherwise.
+sar, supertrend, and the operators without arguments read the bars themselves; sar's numbers are its
+step and maximum, and supertrend's is its multiplier. The KDJ lines smooth 3/3, and a TD countdown
+runs from 1 to 13 after a nine-bar setup. vwap exists on minute bars and restarts each session; obv
+and cumsum run from the first bar loaded.
+
+An exit on a moving-average signal or a trailing stop of three ATRs, for example, is
+{{"op": "or", "args": [{{"op": "lt", "args": [{{"op": "ts_mean", "args": ["close"], "window": 20}},
+{{"op": "ts_mean", "args": ["close"], "window": 50}}]}}, {{"op": "lt", "args": ["close", {{"op": "sub",
+"args": ["high_since_entry", {{"op": "mul", "args": [3, {{"op": "atr", "args": [], "window": 14}}]}}]}}]}}]}}."""
+
+_TRAINING = """Test distinct ideas that could meet the goal on the training bars, then propose the best
+supported candidate; the Critic may ask for more research before the round's test opens. Spend the
+budget so that every round reaches its test and the study its draft."""
+
+_DRAFTING = """The strategies are frozen. Assess the external evidence and its gaps, then submit the
+draft; a revision answers the Critic from the same evidence."""
 
 
-def research_system_prompt(workspace: ResearchWorkspace) -> str:
-    """Stable rules plus the authoritative state, rebuilt from durable state for every call."""
+def study_method(goal: ResearchGoal, *, writes_rules: bool = False) -> str:
+    """The relevant execution model and evidence standard for this goal and role."""
 
-    return f"{SYSTEM_PROMPT}\n\n" + canonical_json(
-        {"authoritative_current_state": _state_payload(workspace)}
+    sections = [_EXECUTION, _DAILY_ROUNDS if goal.bar_interval == "1d" else _MINUTE_ROUND]
+    if goal.avoid_earnings or goal.avoid_fed_decisions:
+        sections.append(_EVENTS)
+    if writes_rules:
+        sections.append(_RULE_LANGUAGE)
+    if any(name in INTRADAY_RSI_STRATEGIES for name in goal.allowed_strategies):
+        sections.append(_FIXED_POLICIES)
+    return "\n\n".join((*sections, _EVIDENCE))
+
+
+def research_rules(goal: ResearchGoal, *, training: bool) -> str:
+    return "\n\n".join(
+        (
+            "You are the Research Agent of a US-equity study. An independent Critic Agent reviews "
+            "your work.",
+            study_method(goal, writes_rules=training),
+            _TRAINING if training else _DRAFTING,
+        )
     )
 
 
+def research_system_prompt(workspace: ResearchWorkspace) -> str:
+    """Stable rules plus the study's state, rebuilt from durable state for every call."""
+
+    stable = research_rules(workspace.goal, training=workspace.phase == "researching")
+    return f"{stable}\n\n" + canonical_json({"current_state": _state_payload(workspace)})
+
+
 def research_input_messages(workspace: ResearchWorkspace) -> list[BaseMessage]:
-    """Open one Research run with the confirmed goal, or with the Critic's revision request."""
+    """Open one Research run with the confirmed goal and the Critic's latest verdict."""
 
-    payload: dict[str, object] = {"confirmed_research_goal": _goal_payload(workspace.goal)}
-    revision = _critic_revision(workspace)
-    if revision is not None:
-        payload["critic_revision"] = revision
-        payload["submitted_draft"] = workspace.critic_rounds[-1].draft.model_dump(mode="json")
-        payload["retrieved_context"] = _retrieved_context(workspace.journal)
+    payload: dict[str, object] = {"confirmed_research_goal": workspace.goal.model_dump(mode="json")}
+    if workspace.lock_rounds and not workspace.critic_rounds:
+        lock = workspace.lock_rounds[-1]
+        payload["lock_review"] = {
+            "round": lock.round,
+            "fingerprint": lock.selected_fingerprint,
+            **lock.review.model_dump(mode="json"),
+        }
+        # A new conversation: the state shows the candidates, and this what else was measured.
+        if workspace.phase == "researching":
+            payload |= training_measurements(workspace)
+    if workspace.critic_rounds:
+        reviewed = workspace.critic_rounds[-1]
+        payload["critic_revision"] = reviewed.review.model_dump(mode="json")
+        payload["submitted_draft"] = reviewed.draft.model_dump(mode="json")
+        payload["retrieved_context"] = retrieved_context(workspace)
     return [HumanMessage(canonical_json(payload))]
-
-
-def _goal_payload(goal: ResearchGoal) -> dict[str, object]:
-    payload = goal.model_dump(mode="json")
-    payload["message_type"] = "confirmed_research_goal"
-    return payload
 
 
 def _state_payload(workspace: ResearchWorkspace) -> dict[str, object]:
     return {
-        "message_type": "authoritative_current_state",
         "phase": workspace.phase,
+        **study_rounds(workspace),
         "locked_candidate": _locked_candidate_payload(workspace),
-        "tested_candidates": [
-            _candidate_payload(candidate) for candidate in workspace.candidates[:8]
-        ],
-        "unresolved_issues": [workspace.fatal_reason] if workspace.fatal_reason else [],
-        "final_batch_completed": workspace.final_batch_completed,
-        "budget": _budget_payload(workspace),
+        "tested_candidates": [candidate_evidence(candidate) for candidate in workspace.candidates],
+        "budget": research_budget(workspace),
     }
 
 
-def _critic_revision(workspace: ResearchWorkspace) -> dict[str, object] | None:
-    if not workspace.critic_rounds:
-        return None
-    review = workspace.critic_rounds[-1].review
-    if review is None or review.verdict != "revise":
-        return None
-    return review.model_dump(mode="json")
+def study_rounds(workspace: ResearchWorkspace) -> dict[str, object]:
+    """Where the study's rounds stand: the current one, every test window, and each lock's test."""
+
+    return {
+        "round": workspace.round,
+        "test_windows": [
+            {"round": number, **window.model_dump(mode="json")}
+            for number, window in enumerate(workspace.test_windows, start=1)
+        ],
+        "round_locks": [
+            {
+                "round": lock.round,
+                "fingerprint": lock.fingerprint,
+                "strategy_name": workspace.candidate(lock.fingerprint).strategy_name,
+                "test_metrics": asdict(lock.test.metrics),
+                "test_mean_exposure": lock.test.mean_exposure,
+            }
+            for lock in workspace.round_locks
+        ],
+    }
 
 
-def _retrieved_context(journal: list[ToolCallRecord]) -> list[dict[str, object]]:
-    """Every successful context search, carried into a revision run's fresh conversation."""
+def training_measurements(workspace: ResearchWorkspace) -> dict[str, object]:
+    """What the study measured on its training bars besides its candidates, by round."""
+
+    def measured(tool_name: str) -> list[dict[str, object]]:
+        return [
+            {
+                "round": call.observation.identifiers["round"],
+                **call.arguments,
+                "metrics": call.observation.metrics,
+            }
+            for call in workspace.completed_calls(tool_name)
+        ]
+
+    return {
+        "sample_in_explorations": measured("study_expression"),
+        "sample_in_asset_statistics": measured("calculate_asset_statistics"),
+    }
+
+
+def retrieved_context(workspace: ResearchWorkspace) -> list[dict[str, object]]:
+    """Every context search and what it found, for a review or a revision."""
 
     return [
         {
-            "queries": search.arguments["queries"],
-            "revision_reason": search.arguments.get("revision_reason"),
-            "summary": search.observation.summary,
-            "source_counts": dict(search.observation.metrics),
-            "warnings": list(search.observation.warnings),
-            "evidence": [
-                evidence.model_dump(mode="json") for evidence in search.observation.evidence
-            ],
+            "queries": search.arguments,
+            **search.observation.model_dump(mode="json", include={"summary", "evidence"}),
         }
-        for search in journal
-        if search.tool_name == "search_market_context" and search.observation.status == "success"
+        for search in workspace.context_searches
     ]
 
 
-def _candidate_payload(candidate: CandidateRecord) -> dict[str, object]:
+def candidate_evidence(candidate: CandidateRecord) -> dict[str, object]:
     return {
         "fingerprint": candidate.fingerprint,
         "strategy_name": candidate.strategy_name,
         "parameters": candidate.parameters,
+        "hypothesis": candidate.hypothesis,
+        "designed_in_round": candidate.round,
         "training_metrics": asdict(candidate.training.metrics),
         "training_mean_exposure": candidate.training.mean_exposure,
+        "training_halves": candidate.training_halves,
     }
 
 
 def _locked_candidate_payload(workspace: ResearchWorkspace) -> dict[str, object] | None:
-    locked = workspace.candidate(workspace.locked_fingerprint)
-    if locked is None:
+    walk_forward = workspace.walk_forward
+    if walk_forward is None:
         return None
-    payload = _candidate_payload(locked)
-    if locked.test is not None:
-        payload["test_metrics"] = asdict(locked.test.metrics)
-        payload["test_mean_exposure"] = locked.test.mean_exposure
-    return payload
-
-
-def _budget_payload(workspace: ResearchWorkspace) -> dict[str, object]:
-    budget = workspace.budget
     return {
-        "agent_steps": {
-            "used": workspace.agent_steps,
-            "remaining": max(0, budget.max_agent_steps - workspace.agent_steps),
-        },
-        "tool_calls": {
-            "used": workspace.tool_calls,
-            "remaining": max(0, budget.max_tool_calls - workspace.tool_calls),
-        },
-        "training_backtests": {
-            "used": workspace.training_backtests,
-            "remaining": max(
-                0,
-                budget.max_training_backtests - workspace.training_backtests,
-            ),
-        },
+        "fingerprint": workspace.locked_fingerprint,
+        "walk_forward_metrics": asdict(walk_forward.metrics),
+        "walk_forward_mean_exposure": walk_forward.mean_exposure,
     }

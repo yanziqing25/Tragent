@@ -6,214 +6,173 @@ from dataclasses import asdict
 
 from langchain_core.messages import BaseMessage, HumanMessage
 
-from tragent.research.agent.models import CriticReview, ToolObservation
-from tragent.research.agent.workspace import CriticRound, ResearchWorkspace, canonical_json
+from tragent.research.agent.models import (
+    MAX_DRAFT_REVIEWS,
+    MAX_LOCK_REVIEWS,
+    CriticReview,
+    ResearchGoal,
+    ToolObservation,
+)
+from tragent.research.agent.prompt import (
+    candidate_evidence,
+    retrieved_context,
+    study_method,
+    study_rounds,
+    training_measurements,
+)
+from tragent.research.agent.workspace import (
+    ResearchWorkspace,
+    canonical_json,
+    critic_budget,
+    research_budget,
+)
 
-MAX_CRITIC_AGENT_STEPS = 10
-MAX_CRITIC_TOOL_CALLS = 6
 
-CRITIC_SYSTEM_PROMPT = """You are the independent Critic Agent for a frozen US-equity study.
-Choose exactly one tool call per turn and base each decision on the available observations.
-Financial metrics are authoritative tool outputs. The candidate, parameters, and sample-out
-evaluation are frozen.
+def lock_review_rules(goal: ResearchGoal) -> str:
+    """The Critic's rules while the round's window stays sealed."""
 
-For 1m, periods are minute bars, positions close each session, comparison uses Session Buy and Hold,
-and annualized metrics are N/A. A short window supports a limited historical conclusion; reject
-claims of long-term effectiveness, not the study merely for its duration.
+    return f"""You are the independent Critic Agent of a US-equity study. The Research Agent proposes a
+trained candidate for its round's test, which opens the round's window once and for good. Judge the
+proposal on its training evidence before that window opens.
 
-Before submitting any verdict, call inspect_retrieved_context and use its Observation to verify the
-draft's citations and assessment of official evidence, third-party news, and unverified community
-views, including source failures, gaps, conflicts, and confidence, and that news or community
-items dated after the study end are presented as current background. Use drawdown or benchmark
-tools when they help resolve a review question.
+{study_method(goal)}
 
-Judge whether the conclusion is supported by the metrics, goal constraints, and exploration shown
-in sample_in_candidates. A candidate's success or failure alone does not establish a family-wide
-claim. Reject a family comparison when a requested family's only candidate is clearly anomalous
-(very low trade count, a constraint breach, non-positive return, or materially weak peer-relative
-evidence) and lacks a materially different follow-up. Disclosing this gap does not resolve it.
-This follow-up requirement applies to tunable families. The fixed 1m intraday_rsi,
-rsi_price_exit, and rsi_vwap_exit policies take parameters={}; compare the variants with the
-intraday_rsi baseline on returns, costs, and average exposure rather than requesting tuning.
-A normal informative result need not be retested; a well-supported no_strategy conclusion is valid.
+Accept a proposal whose rule tests its hypothesis, serves the goal, and has the evidence to be worth the
+window. Otherwise ask for the specific research, within the remaining budget, that would settle what is
+missing."""
 
-Finish through submit_critic_review: accept a supported draft, revise a correctable evidence check,
-conclusion, or limitation, and reject a draft whose correction requires another backtest or a changed
-candidate. Revisions keep the frozen parameters and fingerprint; round two must accept or reject.
-Reserve one decision and tool call for submission, and express unresolved uncertainty in the verdict."""
+
+def final_review_rules(goal: ResearchGoal) -> str:
+    """The Critic's rules for a draft whose candidates and tests are frozen."""
+
+    return f"""You are the independent Critic Agent of a US-equity study. Every round's candidate and the
+walk-forward are frozen. Judge the Research Agent's draft against them.
+
+{study_method(goal)}
+
+Accept a draft whose conclusion answers the goal, accounts for the trials, and follows from the evidence,
+including the external context it cites. Ask for a revision when the frozen evidence can settle the
+issue, and reject the draft when only new research could. The last review round accepts or rejects."""
 
 
 def critic_system_prompt(workspace: ResearchWorkspace) -> str:
     """Stable review rules plus the active round's budget, rebuilt for every call."""
 
-    review_round = _active_round(workspace)
-    state = {
-        "message_type": "critic_current_state",
-        "budget": {
-            "agent_steps": {
-                "used": review_round.agent_steps,
-                "remaining": MAX_CRITIC_AGENT_STEPS - review_round.agent_steps,
-            },
-            "tool_calls": {
-                "used": review_round.tool_calls,
-                "remaining": MAX_CRITIC_TOOL_CALLS - review_round.tool_calls,
-            },
-        },
-    }
-    return f"{CRITIC_SYSTEM_PROMPT}\n\n" + canonical_json({"critic_current_state": state})
+    if workspace.phase == "researching":
+        rules = lock_review_rules(workspace.goal)
+    else:
+        rules = final_review_rules(workspace.goal)
+    state = {"budget": critic_budget(workspace.active_review)}
+    return f"{rules}\n\n" + canonical_json({"current_state": state})
 
 
 def critic_input_messages(workspace: ResearchWorkspace) -> list[BaseMessage]:
-    """Open one review with the frozen evidence packet; no Research messages or raw data."""
+    """Open one review with the evidence packet; no Research messages or raw data."""
 
-    packet = _review_packet(workspace, _active_round(workspace))
+    if workspace.phase == "researching":
+        packet = _lock_review_packet(workspace)
+    else:
+        packet = _review_packet(workspace)
     return [HumanMessage(canonical_json({"critic_review_packet": packet}))]
 
 
-def submit_critic_review(
+def submit_lock_review(
     workspace: ResearchWorkspace,
-    review_round: CriticRound,
     *,
     verdict: str,
     summary: str,
     issues: tuple[str, ...],
     required_revision: str | None,
 ) -> ToolObservation:
-    """Validate and store one Critic verdict without finalizing reports inside the Tool."""
+    """Store the verdict on the proposed candidate; the workflow locks an accepted one."""
 
-    tool_name = "submit_critic_review"
-    try:
-        _require_active_round(workspace, review_round)
-    except ValueError:
-        return ToolObservation(
-            tool_name=tool_name,
-            status="rejected",
-            summary="Only the active Critic round may submit a review.",
-        )
-    if review_round.review is not None:
-        return ToolObservation(
-            tool_name=tool_name,
-            status="rejected",
-            summary="This Critic round already has a submitted review.",
-        )
-    if len(workspace.critic_rounds) == 2 and verdict == "revise":
-        return ToolObservation(
-            tool_name=tool_name,
-            status="rejected",
-            summary="Round two cannot revise; submit accept or reject.",
-            identifiers={
-                "error_category": "field_combination",
-                "required_fields": "verdict=accept|reject",
-            },
-        )
-    try:
-        review = CriticReview(
-            verdict=verdict,
-            summary=summary,
-            issues=issues,
-            required_revision=required_revision,
-        )
-    except (TypeError, ValueError):
-        return ToolObservation(
-            tool_name=tool_name,
-            status="rejected",
-            summary="The Critic review fields are invalid or inconsistent.",
-        )
-
-    review_round.review = review
-    return ToolObservation(
-        tool_name=tool_name,
-        status="success",
-        summary=f"Critic review round {len(workspace.critic_rounds)} submitted: {review.verdict}.",
-        identifiers={
-            "verdict": review.verdict,
-            "review_round": str(len(workspace.critic_rounds)),
-        },
+    if verdict == "revise":
+        if workspace.round_lock_reviews == MAX_LOCK_REVIEWS:
+            return ToolObservation.rejected("The last proposal cannot be sent back; accept it.")
+        if research_budget(workspace)["training_backtests"]["remaining"] == 0:
+            return ToolObservation.rejected(
+                "No training backtests remain for more research; accept the proposal."
+            )
+    workspace.lock_rounds[-1].review = CriticReview(
+        verdict=verdict, summary=summary, issues=issues, required_revision=required_revision
+    )
+    workspace.active_agent = "research"
+    return ToolObservation.success(
+        f"Round {workspace.round} lock review {workspace.round_lock_reviews} submitted: {verdict}.",
+        identifiers={"verdict": verdict},
     )
 
 
-def _review_packet(
+def submit_critic_review(
     workspace: ResearchWorkspace,
-    review_round: CriticRound,
-) -> dict[str, object]:
-    selected = workspace.candidate(workspace.locked_fingerprint)
-    if selected is None or selected.test is None:
-        raise ValueError("Critic review requires one frozen evaluated fingerprint")
-    prior_review = (
-        workspace.critic_rounds[-2].review.model_dump(mode="json")
-        if len(workspace.critic_rounds) == 2 and workspace.critic_rounds[-2].review is not None
-        else None
+    *,
+    verdict: str,
+    summary: str,
+    issues: tuple[str, ...],
+    required_revision: str | None,
+) -> ToolObservation:
+    """Store the verdict on the draft; the workflow finishes the study or sends the draft back."""
+
+    if verdict == "revise" and len(workspace.critic_rounds) == MAX_DRAFT_REVIEWS:
+        return ToolObservation.rejected("The last review accepts or rejects the draft.")
+    workspace.critic_rounds[-1].review = CriticReview(
+        verdict=verdict, summary=summary, issues=issues, required_revision=required_revision
     )
-    asset_statistics = workspace.latest_success("calculate_asset_statistics")
-    if workspace.goal.bar_interval == "1m":
-        split = (
-            f"{workspace.goal.training_sessions} complete XNYS sample-in session(s) / "
-            f"{workspace.goal.test_sessions} complete XNYS sample-out session(s)"
-        )
-        signal_execution = (
-            "A close signal executes no earlier than the next minute open; positions are "
-            "liquidated at each session's final minute open."
-        )
-    else:
-        split = "70/30 chronological sample-in/sample-out"
-        signal_execution = "A close signal executes no earlier than the next bar."
+    workspace.active_agent = "research"
+    return ToolObservation.success(
+        f"Critic review round {len(workspace.critic_rounds)} submitted: {verdict}.",
+        identifiers={"verdict": verdict},
+    )
+
+
+def _lock_review_packet(workspace: ResearchWorkspace) -> dict[str, object]:
+    proposal = workspace.lock_rounds[-1]
     return {
-        "message_type": "critic_review_packet",
-        "review_round": len(workspace.critic_rounds),
+        **study_rounds(workspace),
+        "lock_round": workspace.round_lock_reviews,
+        "max_lock_rounds": MAX_LOCK_REVIEWS,
         "goal": workspace.goal.model_dump(mode="json"),
-        "research_draft": review_round.draft.model_dump(mode="json"),
-        "locked_candidate": {
-            "fingerprint": selected.fingerprint,
-            "strategy_name": selected.strategy_name,
-            "parameters": selected.parameters,
-            "in_sample_metrics": asdict(selected.training.metrics),
-            "out_of_sample_metrics": asdict(selected.test.metrics),
-            "in_sample_mean_exposure": selected.training.mean_exposure,
-            "out_of_sample_mean_exposure": selected.test.mean_exposure,
+        "proposal": {
+            "fingerprint": proposal.selected_fingerprint,
+            "rationale": proposal.rationale,
         },
-        "sample_in_candidates": [
+        **_study_evidence(workspace),
+        "research_budget": research_budget(workspace),
+        "previous_lock_reviews": [
             {
-                "fingerprint": candidate.fingerprint,
-                "strategy_name": candidate.strategy_name,
-                "parameters": candidate.parameters,
-                "metrics": asdict(candidate.training.metrics),
-                "mean_exposure": candidate.training.mean_exposure,
+                "round": item.round,
+                "fingerprint": item.selected_fingerprint,
+                **item.review.model_dump(mode="json"),
             }
-            for candidate in workspace.candidates[:8]
+            for item in workspace.lock_rounds[:-1]
         ],
-        "sample_in_asset_statistics": None
-        if asset_statistics is None
-        else dict(asset_statistics.metrics),
-        "method": {
-            "split": split,
-            "signal_execution": signal_execution,
-            "transaction_cost_bps": workspace.goal.costs.transaction_cost_bps,
-            "slippage_bps": workspace.goal.costs.slippage_bps,
-        },
-        "warnings": list(selected.test.warnings),
-        "previous_critic_review": prior_review,
     }
 
 
-def _require_active_round(
-    workspace: ResearchWorkspace,
-    review_round: CriticRound,
-) -> None:
-    if _active_round(workspace) is not review_round:
-        raise ValueError("Critic operation requires the active review round")
+def _review_packet(workspace: ResearchWorkspace) -> dict[str, object]:
+    *previous, current = workspace.critic_rounds
+    walk_forward = workspace.walk_forward
+    return {
+        **study_rounds(workspace),
+        "review_round": len(workspace.critic_rounds),
+        "max_review_rounds": MAX_DRAFT_REVIEWS,
+        "goal": workspace.goal.model_dump(mode="json"),
+        "research_draft": current.draft.model_dump(mode="json"),
+        "locked_fingerprint": workspace.locked_fingerprint,
+        "walk_forward": {
+            "out_of_sample_metrics": asdict(walk_forward.metrics),
+            "out_of_sample_mean_exposure": walk_forward.mean_exposure,
+        },
+        **_study_evidence(workspace),
+        "retrieved_context": retrieved_context(workspace),
+        "previous_critic_reviews": [item.review.model_dump(mode="json") for item in previous],
+    }
 
 
-def _active_round(workspace: ResearchWorkspace) -> CriticRound:
-    if workspace.active_agent != "critic" or not workspace.critic_rounds:
-        raise ValueError("Critic operation requires the active review round")
-    return workspace.critic_rounds[-1]
+def _study_evidence(workspace: ResearchWorkspace) -> dict[str, object]:
+    """What the study found on the training bars."""
 
-
-__all__ = [
-    "CRITIC_SYSTEM_PROMPT",
-    "MAX_CRITIC_AGENT_STEPS",
-    "MAX_CRITIC_TOOL_CALLS",
-    "critic_input_messages",
-    "critic_system_prompt",
-    "submit_critic_review",
-]
+    return {
+        "sample_in_candidates": [candidate_evidence(item) for item in workspace.candidates],
+        **training_measurements(workspace),
+    }

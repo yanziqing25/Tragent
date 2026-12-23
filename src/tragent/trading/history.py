@@ -1,26 +1,41 @@
-"""Trade history: IBKR statements users upload, and CSV exports of every trade they hold here.
+"""Trade history: Tragent's own trades, those synced from IBKR or imported from the statements users
+upload, and a CSV of them all.
 
 An Activity Statement CSV holds many sections, each led by its own header row; only the stock
 executions of its Trades section are imported. The original file stays in the object store, and
 each trade is imported once however many overlapping statements arrive.
+
+A statement has one row for what an order traded on a day, while Tragent and IBKR's API know each
+fill. So the history adds an order's fills up to one trade, and leaves out a statement's row of a
+trade it already has that way.
+
+What a trade realized is measured against the average cost of its own book, commissions included:
+each deployment has one, and everything traded by hand shares one per symbol. IBKR instead averages
+a symbol's cost over the whole account, which mixes deployments of the same symbol.
 """
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
-from dataclasses import dataclass
+from collections import defaultdict
+from dataclasses import asdict, astuple, dataclass, fields
 from datetime import UTC, datetime
+from http import HTTPStatus
+from math import copysign
 from typing import Literal
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
-from tragent import storage
-from tragent.db import DatabasePool
+from ib_async import Fill, RequestError
+
+from tragent import accounts, gateway, ibkr, storage
+from tragent.db import DatabaseConnection, DatabasePool
+from tragent.notices import Refused, notice
+from tragent.quant.sessions import EASTERN
+from tragent.trading.orders import Side
 
 MAX_STATEMENT_BYTES = 10 * 1024 * 1024
-# Statements state US stock execution times in exchange time.
-_EASTERN = ZoneInfo("America/New_York")
 # IBKR writes statements in the language of the user's Client Portal; these are English and Chinese.
 _TRADES = {"Trades", "交易"}
 _STOCKS = {"Stocks", "股票"}
@@ -33,17 +48,11 @@ _COLUMNS = {
     "price": ("T. Price", "交易价格"),
     "commission": ("Comm/Fee", "佣金/税"),
 }
-_EXPORT_COLUMNS = ("traded_at", "source", "symbol", "side", "quantity", "price", "commission")
-
-
-class StatementError(Exception):
-    """The file is not an IBKR statement with stock trades; the message says why."""
 
 
 @dataclass(frozen=True, slots=True)
 class StatementTrade:
     symbol: str
-    currency: str
     traded_at: datetime
     # Negative for a sale.
     quantity: float
@@ -57,18 +66,50 @@ class Statement:
     filename: str
     imported: int
     skipped: int
-    uploaded_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class Sync:
+    # The trades that were not in the history before.
+    added: int
 
 
 @dataclass(frozen=True, slots=True)
 class HistoryTrade:
     traded_at: datetime
-    source: Literal["platform", "statement"]
+    source: Literal["platform", "ibkr", "statement"]
     symbol: str
-    side: Literal["buy", "sell"]
+    side: Side
     quantity: float
     price: float
     commission: float | None
+    # None for a trade that closed nothing, or sold by hand more than the history knows was bought.
+    realized: float | None
+
+
+@dataclass(slots=True)
+class _Book:
+    """Shares held and what they cost, commissions included; both negative for a short."""
+
+    shares: float = 0.0
+    cost: float = 0.0
+
+    def trade(self, shares: float, price: float, commission: float) -> float | None:
+        """Book a trade, negative for a sale, and return what the shares it closed realized."""
+
+        side = copysign(1, shares)
+        fee = commission / abs(shares)
+        closed = min(abs(shares), abs(self.shares)) if shares * self.shares < 0 else 0.0
+        realized = None
+        if closed:
+            average = self.cost / self.shares
+            realized = closed * (side * (average - price) - fee)
+            self.shares += side * closed
+            self.cost += side * closed * average
+        opened = shares - side * closed
+        self.shares += opened
+        self.cost += opened * price + abs(opened) * fee
+        return realized
 
 
 def parse_trades(text: str) -> list[StatementTrade]:
@@ -84,14 +125,15 @@ def parse_trades(text: str) -> list[StatementTrade]:
         if row[1] != "Data" or row[2] != "Order" or columns is None:
             continue
         field = {name: row[index] for name, index in columns.items()}
-        if field["category"] not in _STOCKS:
+        # The history adds up US stocks, in dollars.
+        if field["category"] not in _STOCKS or field["currency"] != "USD":
             continue
         trades.append(
             StatementTrade(
-                symbol=field["symbol"],
-                currency=field["currency"],
+                symbol=ibkr.own_symbol(field["symbol"]),
+                # Statements state execution times in exchange time.
                 traded_at=datetime.strptime(field["time"], "%Y-%m-%d, %H:%M:%S")
-                .replace(tzinfo=_EASTERN)
+                .replace(tzinfo=EASTERN)
                 .astimezone(UTC),
                 quantity=_number(field["quantity"]),
                 price=_number(field["price"]),
@@ -100,7 +142,10 @@ def parse_trades(text: str) -> list[StatementTrade]:
             )
         )
     if not trades:
-        raise StatementError("The file has no stock trades from an IBKR Activity Statement")
+        raise Refused(
+            HTTPStatus.UNPROCESSABLE_CONTENT,
+            notice("statement_without_trades"),
+        )
     return trades
 
 
@@ -117,138 +162,237 @@ def _column_indexes(header: list[str]) -> dict[str, int] | None:
     return indexes
 
 
-def import_statement(pool: DatabasePool, user_id: int, filename: str, data: bytes) -> Statement:
+def import_statement(
+    pool: DatabasePool, account: accounts.Account, filename: str, data: bytes
+) -> Statement:
     """Keep the original file, and import each of its trades not already imported."""
 
     try:
         trades = parse_trades(data.decode("utf-8-sig"))
-    except (UnicodeDecodeError, ValueError):
+    except (ValueError, IndexError, csv.Error):
         # Not text, or a Trades section without the expected columns or numbers.
-        raise StatementError("The file is not an IBKR Activity Statement CSV") from None
-    key = f"statements/{user_id}/{uuid4()}.csv"
+        raise Refused(HTTPStatus.UNPROCESSABLE_CONTENT, notice("statement_not_csv")) from None
+    key = f"statements/{account.user_id}/{uuid4()}.csv"
     storage.put(key, data, "text/csv", download_name=filename)
     with pool.connection() as connection, connection.transaction():
         statement_id = connection.execute(
             """
-            INSERT INTO statements (user_id, filename, object_key, imported, skipped)
+            INSERT INTO statements (broker_account_id, filename, object_key, imported, skipped)
             VALUES (%s, %s, %s, 0, 0) RETURNING id
             """,
-            (user_id, filename, key),
+            (account.id, filename, key),
         ).fetchone()["id"]
-        imported = 0
-        for trade in trades:
-            imported += connection.execute(
+        before = _outside_trades(connection, account.id)
+        with connection.cursor() as cursor:
+            cursor.executemany(
                 """
                 INSERT INTO statement_trades (
-                    user_id, statement_id, symbol, currency, traded_at, quantity, price,
-                    commission
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (user_id, symbol, traded_at, quantity, price) DO NOTHING
+                    broker_account_id, statement_id, symbol, traded_at, quantity, price, commission
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (broker_account_id, symbol, traded_at, quantity, price) DO NOTHING
                 """,
-                (
-                    user_id,
-                    statement_id,
-                    trade.symbol,
-                    trade.currency,
-                    trade.traded_at,
-                    trade.quantity,
-                    trade.price,
-                    trade.commission,
-                ),
-            ).rowcount
+                ((account.id, statement_id, *astuple(trade)) for trade in trades),
+            )
+        imported = _outside_trades(connection, account.id) - before
         row = connection.execute(
             """
             UPDATE statements SET imported = %s, skipped = %s WHERE id = %s
-            RETURNING id, filename, imported, skipped, uploaded_at
+            RETURNING id, filename, imported, skipped
             """,
             (imported, len(trades) - imported, statement_id),
         ).fetchone()
     return Statement(**row)
 
 
-def list_statements(pool: DatabasePool, user_id: int) -> list[Statement]:
+def list_statements(pool: DatabasePool, account_id: int) -> list[Statement]:
     with pool.connection() as connection:
         rows = connection.execute(
             """
-            SELECT id, filename, imported, skipped, uploaded_at FROM statements
-            WHERE user_id = %s ORDER BY uploaded_at DESC
+            SELECT id, filename, imported, skipped FROM statements
+            WHERE broker_account_id = %s ORDER BY uploaded_at DESC
             """,
-            (user_id,),
-        ).fetchall()
-    return [Statement(**row) for row in rows]
+            (account_id,),
+        )
+        return [Statement(**row) for row in rows]
 
 
-def statement_download_url(pool: DatabasePool, user_id: int, statement_id: int) -> str | None:
+def statement_download_url(pool: DatabasePool, account_id: int, statement_id: int) -> str:
     with pool.connection() as connection:
         row = connection.execute(
-            "SELECT object_key FROM statements WHERE id = %s AND user_id = %s",
-            (statement_id, user_id),
+            "SELECT object_key FROM statements WHERE id = %s AND broker_account_id = %s",
+            (statement_id, account_id),
         ).fetchone()
-    return storage.download_url(row["object_key"]) if row else None
+    if row is None:
+        raise Refused(HTTPStatus.NOT_FOUND, notice("statement_not_found"))
+    return storage.download_url(row["object_key"])
 
 
-def trade_history(pool: DatabasePool, user_id: int) -> list[HistoryTrade]:
-    """Every trade the user holds here, newest first: platform fills and imported trades."""
+def sync_fills(pool: DatabasePool, account: accounts.Account) -> Sync:
+    """Keep the fills of the last days that IBKR reports for orders Tragent did not place."""
+
+    fills = asyncio.run(_recent_fills(*gateway.gateway_address(account.user_id)))
+    with pool.connection() as connection, connection.transaction():
+        before = _outside_trades(connection, account.id)
+        with connection.cursor() as cursor:
+            cursor.executemany(
+                """
+                INSERT INTO synced_fills (
+                    broker_account_id, exec_id, perm_id, symbol, side, shares, price, commission,
+                    executed_at
+                )
+                SELECT
+                    %(account)s, %(exec_id)s::text, %(perm_id)s, %(symbol)s, %(side)s, %(shares)s,
+                    %(price)s, %(commission)s, %(executed_at)s
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM executions e JOIN orders o ON o.id = e.order_id
+                    WHERE e.exec_id = %(exec_id)s AND o.broker_account_id = %(account)s
+                )
+                ON CONFLICT (broker_account_id, exec_id) DO UPDATE SET commission = EXCLUDED.commission
+                WHERE EXCLUDED.commission IS NOT NULL
+                    AND synced_fills.commission IS DISTINCT FROM EXCLUDED.commission
+                """,
+                [
+                    {
+                        "account": account.id,
+                        "exec_id": fill.execution.execId,
+                        "perm_id": fill.execution.permId,
+                        "symbol": ibkr.own_symbol(fill.contract.symbol),
+                        "side": "buy" if fill.execution.side == "BOT" else "sell",
+                        "shares": fill.execution.shares,
+                        "price": fill.execution.price,
+                        "commission": fill.commissionReport.commissionAndFees,
+                        "executed_at": fill.execution.time,
+                    }
+                    for fill in fills
+                    if fill.contract.secType == "STK"
+                ],
+            )
+        return Sync(_outside_trades(connection, account.id) - before)
+
+
+async def _recent_fills(host: str, port: int) -> list[Fill]:
+    try:
+        async with asyncio.timeout(ibkr.FILLS_TIMEOUT_SECONDS):
+            with await ibkr.connect(host, port) as ib:
+                ib.RaiseRequestErrors = True
+                return await ibkr.recent_fills(ib)
+    except RequestError:
+        raise Refused(HTTPStatus.BAD_GATEWAY, notice("account_sync_failed")) from None
+    except OSError:
+        raise Refused(HTTPStatus.SERVICE_UNAVAILABLE, notice("gateway_not_connected")) from None
+
+
+def trade_history(
+    pool: DatabasePool, account_id: int, limit: int | None = None
+) -> list[HistoryTrade]:
+    """The trades the user holds here, newest first: the latest few, or every one."""
 
     with pool.connection() as connection:
         rows = connection.execute(
-            """
-            SELECT e.executed_at AS traded_at, 'platform' AS source, o.symbol, o.side,
-                e.shares::float8 AS quantity, e.price::float8 AS price,
-                e.commission::float8 AS commission
-            FROM executions e JOIN orders o ON o.id = e.order_id WHERE o.user_id = %(user)s
-            UNION ALL
-            SELECT traded_at, 'statement', symbol,
-                CASE WHEN quantity > 0 THEN 'buy' ELSE 'sell' END,
-                abs(quantity)::float8, price::float8, commission::float8
-            FROM statement_trades WHERE user_id = %(user)s
-            ORDER BY traded_at DESC
-            """,
-            {"user": user_id},
+            _HISTORY + " ORDER BY traded_at", {"account": account_id}
         ).fetchall()
-    return [HistoryTrade(**row) for row in rows]
+        splits = connection.execute(_SPLITS, {"account": account_id}).fetchall()
+    trades = _with_realized(rows, splits)[::-1]
+    return trades[:limit]
 
 
-def export_history(pool: DatabasePool, user_id: int) -> str:
-    """Store the trade history as a CSV and return a short-lived link to download it."""
+def _with_realized(rows: list[dict], splits: list[dict]) -> list[HistoryTrade]:
+    """The trades, oldest first, with what each realized in its own book."""
+
+    books: defaultdict[int | str, _Book] = defaultdict(_Book)
+    trades = []
+    for row in sorted(rows + splits, key=lambda row: row["traded_at"]):
+        deployment_id = row.pop("deployment_id")
+        if "shares" in row:
+            books[deployment_id].shares += row["shares"]
+            continue
+        by_hand = deployment_id is None
+        key = row["symbol"] if by_hand else deployment_id
+        shares = row["quantity"] if row["side"] == "buy" else -row["quantity"]
+        if by_hand and shares < 0 and books[key].shares < -shares:
+            # Some of these shares were bought before the history begins, at an unknown cost.
+            del books[key]
+            realized = None
+        else:
+            realized = books[key].trade(shares, row["price"], row["commission"] or 0.0)
+        trades.append(HistoryTrade(**row, realized=realized))
+    return trades
+
+
+def _outside_trades(connection: DatabaseConnection, account_id: int) -> int:
+    """How many trades of the history Tragent did not place."""
+
+    return connection.execute(
+        f"SELECT count(*) AS total FROM ({_HISTORY}) history WHERE source <> 'platform'",
+        {"account": account_id},
+    ).fetchone()["total"]
+
+
+_HISTORY = """
+        WITH own AS (
+            SELECT e.exec_id, o.id, o.deployment_id, o.symbol, o.side, e.shares, e.price,
+                e.commission, e.executed_at
+            FROM executions e JOIN orders o ON o.id = e.order_id WHERE o.broker_account_id = %(account)s
+        ),
+        fills AS (
+            SELECT 'platform' AS source, * FROM own
+            UNION ALL
+            SELECT 'ibkr', exec_id, perm_id, NULL, symbol, side, shares, price, commission,
+                executed_at
+            FROM synced_fills s
+            WHERE broker_account_id = %(account)s AND NOT EXISTS (
+                SELECT 1 FROM own WHERE own.exec_id = s.exec_id
+            )
+        ),
+        traded AS (
+            SELECT source, deployment_id, symbol, side, min(executed_at) AS began,
+                max(executed_at) AS traded_at,
+                sum(shares) AS quantity, sum(shares * price) / sum(shares) AS price,
+                sum(commission) AS commission
+            FROM fills
+            GROUP BY source, id, deployment_id, symbol, side,
+                (executed_at AT TIME ZONE 'America/New_York')::date
+        )
+        SELECT traded_at, source, deployment_id, symbol, side, quantity::float8, price::float8,
+            commission::float8
+        FROM traded
+        UNION ALL
+        SELECT traded_at, 'statement', NULL, symbol, CASE WHEN quantity > 0 THEN 'buy' ELSE 'sell' END,
+            abs(quantity)::float8, price::float8, commission::float8
+        FROM statement_trades s
+        WHERE broker_account_id = %(account)s AND NOT EXISTS (
+            -- A statement rounds the price and cuts the time to the second.
+            SELECT 1 FROM traded t
+            WHERE t.symbol = s.symbol AND t.quantity = abs(s.quantity)
+                AND (t.side = 'buy') = (s.quantity > 0)
+                AND s.traded_at BETWEEN t.began - interval '1 second'
+                    AND t.traded_at + interval '1 second'
+                AND abs(t.price - s.price) < 0.01
+        )
+"""
+
+
+# A deployment's splits change its shares before the session opens, and not what they cost.
+_SPLITS = """
+        SELECT a.deployment_id, a.shares::float8,
+            a.ex_date::timestamp AT TIME ZONE 'America/New_York' AS traded_at
+        FROM deployment_adjustments a JOIN deployments d ON d.id = a.deployment_id
+        WHERE d.broker_account_id = %(account)s AND a.shares <> 0
+"""
+
+
+def history_csv(pool: DatabasePool, account_id: int) -> str:
+    """The trade history as a CSV, newest trade first."""
 
     output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(_EXPORT_COLUMNS)
-    for trade in trade_history(pool, user_id):
-        writer.writerow(
-            [
-                trade.traded_at.isoformat(),
-                trade.source,
-                trade.symbol,
-                trade.side,
-                trade.quantity,
-                trade.price,
-                "" if trade.commission is None else trade.commission,
-            ]
-        )
-    now = datetime.now(UTC)
-    key = f"exports/{user_id}/{now:%Y%m%dT%H%M%S}-{uuid4().hex[:8]}.csv"
-    storage.put(
-        key, output.getvalue().encode(), "text/csv", download_name=f"trades-{now:%Y-%m-%d}.csv"
+    writer = csv.DictWriter(output, [field.name for field in fields(HistoryTrade)])
+    writer.writeheader()
+    writer.writerows(
+        {**asdict(trade), "traded_at": trade.traded_at.isoformat()}
+        for trade in trade_history(pool, account_id)
     )
-    return storage.download_url(key)
+    return output.getvalue()
 
 
 def _number(text: str) -> float:
     return float(text.replace(",", ""))
-
-
-__all__ = [
-    "MAX_STATEMENT_BYTES",
-    "HistoryTrade",
-    "Statement",
-    "StatementError",
-    "StatementTrade",
-    "export_history",
-    "import_statement",
-    "list_statements",
-    "parse_trades",
-    "statement_download_url",
-    "trade_history",
-]

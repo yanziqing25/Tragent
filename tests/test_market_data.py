@@ -1,371 +1,303 @@
+"""Daily bars from Yahoo, minute bars from an IB Gateway or Alpaca, and a study's data out of them."""
+
 from __future__ import annotations
 
 from datetime import date
 from typing import Any
 
-import exchange_calendars as xcals
-import numpy as np
 import pandas as pd
 import pytest
+from alpaca.common.exceptions import APIError
+from alpaca.data.models import BarSet
+from alpaca.data.requests import StockBarsRequest
+from ib_async import BarData
 
-import tragent.quant.market_data as market_data_module
+from tragent import ibkr
+from tragent.quant import market_data
 from tragent.quant.market_data import (
+    AlpacaMinuteBars,
     MarketDataDownloadError,
-    MarketDataError,
     YFinanceProvider,
-    align_market_data,
-    calculate_asset_statistics,
-    latest_completed_us_market_session,
-    normalize_market_data,
+    adjust_for_dividends,
+    daily_study,
+    download_minutes,
+    minute_study,
+    regular_sessions,
 )
+from tragent.quant.models import DataWarning, MarketData
+from tragent.quant.sessions import XNYS, bar_sessions
 
 
-def make_raw_bars(
-    dates: list[str] | pd.DatetimeIndex,
-    *,
-    opens: list[object] | None = None,
-    closes: list[object] | None = None,
-) -> pd.DataFrame:
-    rows = len(dates)
-    open_values = opens if opens is not None else [100.0 + index for index in range(rows)]
-    close_values = closes if closes is not None else [101.0 + index for index in range(rows)]
-    return pd.DataFrame(
-        {
-            "Open": open_values,
-            "High": [105.0 + index for index in range(rows)],
-            "Low": [95.0 + index for index in range(rows)],
-            "Close": close_values,
-            "Volume": [1_000 + index for index in range(rows)],
-        },
-        index=pd.DatetimeIndex(dates),
-    )
+def _yahoo_bars(*dates: str, **columns: list[float]) -> pd.DataFrame:
+    """Bars as yfinance returns them."""
+
+    prices = {name: 100.0 for name in ("Close", "High", "Low", "Open")}
+    return pd.DataFrame(prices | {"Volume": 1_000} | columns, index=pd.DatetimeIndex(dates))
 
 
-def test_provider_uses_inclusive_end_and_normalizes_symbol(
+def _yahoo(monkeypatch: pytest.MonkeyPatch, bars: pd.DataFrame) -> list[dict[str, Any]]:
+    """A Yahoo that serves these bars, and the downloads asked of it."""
+
+    asked: list[dict[str, Any]] = []
+
+    def download(**request: Any) -> pd.DataFrame:
+        asked.append(request)
+        return bars
+
+    monkeypatch.setattr(market_data.yf, "download", download)
+    return asked
+
+
+def test_daily_bars_run_through_the_end_date_in_the_standard_columns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls: list[dict[str, Any]] = []
-    raw = make_raw_bars(["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"])
+    asked = _yahoo(monkeypatch, _yahoo_bars("2024-01-02", "2024-01-03"))
 
-    def fake_download(**kwargs: Any) -> pd.DataFrame:
-        calls.append(kwargs)
-        return raw
+    bars = YFinanceProvider().get_daily_bars("BRK.B", date(2024, 1, 1), date(2024, 1, 3))
 
-    result = YFinanceProvider(fake_download).get_daily_bars(
-        " aapl ", date(2024, 1, 1), "2024-01-03"
+    assert (asked[0]["tickers"], asked[0]["start"], asked[0]["end"]) == (
+        "BRK-B",
+        "2024-01-01",
+        "2024-01-04",
     )
-
-    assert calls == [
-        {
-            "tickers": "AAPL",
-            "start": "2024-01-01",
-            "end": "2024-01-04",
-            "interval": "1d",
-            "auto_adjust": True,
-            "actions": False,
-            "threads": False,
-            "progress": False,
-            "multi_level_index": False,
-        }
-    ]
-    assert result.symbol == "AAPL"
-    assert result.bars.index.equals(pd.date_range("2024-01-01", "2024-01-03"))
-    assert result.quality.valid_rows == 3
-    assert any("outside the requested range" in warning for warning in result.quality.warnings)
-
-    calendar = xcals.get_calendar("XNYS")
-    sessions = calendar.sessions_in_range("2024-07-02", "2024-07-03")
-    minute_index = pd.DatetimeIndex(
-        timestamp
-        for session in sessions
-        for timestamp in pd.date_range(
-            calendar.session_open(session),
-            calendar.session_close(session) - pd.Timedelta(minutes=1),
-            freq="1min",
-        )
-    )
-    minute_calls: list[dict[str, Any]] = []
-
-    def minute_download(**kwargs: Any) -> pd.DataFrame:
-        minute_calls.append(kwargs)
-        return make_raw_bars(minute_index)
-
-    monkeypatch.setattr(
-        market_data_module,
-        "_current_utc_time",
-        lambda: pd.Timestamp("2024-07-04 00:00:00+00:00"),
-    )
-    minute = YFinanceProvider(minute_download).get_minute_bars("aapl", "2024-07-03", 2)
-
-    assert minute.bar_interval == "1m"
-    assert tuple(dict.fromkeys(minute.session_labels)) == ("2024-07-02", "2024-07-03")
-    assert minute.bars.index.tz is not None
-    assert minute_calls[0]["interval"] == "1m"
-    assert minute_calls[0]["prepost"] is False
-    assert len(minute.bars) == 390 + 210
-
-    completed_sessions = calendar.sessions_in_range("2024-07-01", "2024-07-02")
-    completed_index = pd.DatetimeIndex(
-        timestamp
-        for session in completed_sessions
-        for timestamp in pd.date_range(
-            calendar.session_open(session),
-            calendar.session_close(session) - pd.Timedelta(minutes=1),
-            freq="1min",
-        )
-    )
-    monkeypatch.setattr(
-        market_data_module,
-        "_current_utc_time",
-        lambda: pd.Timestamp("2024-07-03 16:00:00+00:00"),
-    )
-    while_market_is_open = YFinanceProvider(
-        lambda **_kwargs: make_raw_bars(completed_index)
-    ).get_minute_bars("aapl", "2024-07-03", 2)
-
-    assert tuple(dict.fromkeys(while_market_is_open.session_labels)) == (
-        "2024-07-01",
-        "2024-07-02",
-    )
+    assert asked[0]["auto_adjust"] is True
+    assert list(bars.columns) == ["open", "high", "low", "close", "volume"]
+    assert bars.index.equals(pd.DatetimeIndex(["2024-01-02", "2024-01-03"]))
 
 
-def regular_session_minutes(start: str, exclusive_end: str) -> pd.DatetimeIndex:
-    calendar = xcals.get_calendar("XNYS")
-    sessions = calendar.sessions_in_range(start, pd.Timestamp(exclusive_end) - pd.Timedelta(days=1))
-    return pd.DatetimeIndex(
-        timestamp
-        for session in sessions
-        for timestamp in pd.date_range(
-            calendar.session_open(session),
-            calendar.session_close(session) - pd.Timedelta(minutes=1),
-            freq="1min",
-        )
-    )
-
-
-def test_provider_downloads_minute_sessions_within_yahoo_request_windows(
+def test_corporate_actions_are_the_days_with_a_dividend_or_a_split(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls: list[tuple[str, str]] = []
-
-    def minute_download(**kwargs: Any) -> pd.DataFrame:
-        calls.append((kwargs["start"], kwargs["end"]))
-        return make_raw_bars(regular_session_minutes(kwargs["start"], kwargs["end"]))
-
-    monkeypatch.setattr(
-        market_data_module,
-        "_current_utc_time",
-        lambda: pd.Timestamp("2024-07-27 00:00:00+00:00"),
+    bars = _yahoo_bars(
+        *("2024-06-07", "2024-06-10", "2024-06-11"),
+        **{"Dividends": [0.0, 0.0, 0.01], "Stock Splits": [0.0, 10.0, 0.0]},
     )
-    minute = YFinanceProvider(minute_download).get_minute_bars("AAPL", "2024-07-26", 15)
+    asked = _yahoo(monkeypatch, bars)
 
-    assert calls == [
-        ("2024-07-08", "2024-07-16"),
-        ("2024-07-16", "2024-07-24"),
-        ("2024-07-24", "2024-07-27"),
-    ]
-    labels = tuple(dict.fromkeys(minute.session_labels))
-    assert (len(labels), labels[0], labels[-1]) == (15, "2024-07-08", "2024-07-26")
-    assert len(minute.bars) == 15 * 390
-    assert minute.bars.index.is_monotonic_increasing
+    found = YFinanceProvider().get_corporate_actions("NVDA", date(2024, 6, 1), date(2024, 6, 30))
+
+    assert found.to_dict("index") == {
+        pd.Timestamp("2024-06-10"): {"dividend": 0.0, "split": 10.0},
+        pd.Timestamp("2024-06-11"): {"dividend": 0.01, "split": 0.0},
+    }
+    assert asked[0]["actions"] is True
 
 
-def test_provider_limits_minute_sessions_to_yahoo_history(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def unexpected_download(**_kwargs: Any) -> pd.DataFrame:
-        raise AssertionError("no download is expected")
+def test_no_bars_from_yahoo_are_a_failed_download(monkeypatch: pytest.MonkeyPatch) -> None:
+    _yahoo(monkeypatch, _yahoo_bars())
 
-    monkeypatch.setattr(
-        market_data_module,
-        "_current_utc_time",
-        lambda: pd.Timestamp("2024-07-27 00:00:00+00:00"),
-    )
-    provider = YFinanceProvider(unexpected_download)
-
-    # 2024-06-28 through 2024-07-26 hold the 20 sessions inside the last 30 days.
-    with pytest.raises(MarketDataError, match="last 30 days of minute data"):
-        provider.get_minute_bars("AAPL", "2024-07-26", 21)
-    with pytest.raises(MarketDataError, match="last 30 days of minute data"):
-        provider.get_minute_bars("AAPL", "2024-06-27", 1)
+    with pytest.raises(MarketDataDownloadError, match="AAPL"):
+        YFinanceProvider().get_daily_bars("AAPL", date(2024, 1, 1), date(2024, 1, 31))
 
 
-def test_provider_rejects_invalid_dates_before_downloading() -> None:
-    called = False
+class FakeGateway:
+    """An IB Gateway that answers a historical request with each regular minute it covers."""
 
-    def fake_download(**_kwargs: Any) -> pd.DataFrame:
-        nonlocal called
-        called = True
-        return make_raw_bars(["2024-01-01", "2024-01-02"])
+    def __init__(self, *, refuse: bool = False, answer: bool = True, cut: str | None = None):
+        self.refuse = refuse
+        self.answer = answer
+        self.cut = pd.Timestamp(cut) if cut else None
+        self.connections: list[dict[str, Any]] = []
+        self.requests: list[dict[str, Any]] = []
 
-    provider = YFinanceProvider(fake_download)
+    def __call__(self) -> FakeGateway:
+        return self
 
-    with pytest.raises(MarketDataError, match="start_date must be on or before end_date"):
-        provider.get_daily_bars("AAPL", "2024-02-01", "2024-01-01")
-    with pytest.raises(MarketDataError, match="start_date must be an ISO date"):
-        provider.get_daily_bars("AAPL", "01/01/2024", "2024-02-01")
+    def __enter__(self) -> FakeGateway:
+        return self
 
-    assert called is False
+    def __exit__(self, *_exc: object) -> None:
+        pass
 
+    async def connectAsync(self, *args: Any, **kwargs: Any) -> FakeGateway:
+        if self.refuse:
+            raise ConnectionRefusedError
+        self.connections.append(kwargs)
+        return self
 
-@pytest.mark.parametrize(
-    ("now_utc", "expected"),
-    [
-        ("2026-09-17 16:06:51+00:00", date(2026, 9, 16)),
-        ("2026-09-17 20:00:00+00:00", date(2026, 9, 17)),
-        ("2026-09-19 12:00:00+00:00", date(2026, 9, 18)),
-    ],
-)
-def test_latest_completed_us_market_session(
-    monkeypatch: pytest.MonkeyPatch,
-    now_utc: str,
-    expected: date,
-) -> None:
-    monkeypatch.setattr(
-        market_data_module,
-        "_current_utc_time",
-        lambda: pd.Timestamp(now_utc),
-    )
-
-    assert latest_completed_us_market_session() == expected
-
-
-def test_provider_hides_downloader_exception_details() -> None:
-    def failing_download(**_kwargs: Any) -> pd.DataFrame:
-        raise RuntimeError("request failed with secret-token")
-
-    with pytest.raises(MarketDataDownloadError) as error:
-        YFinanceProvider(failing_download).get_daily_bars("AAPL", "2024-01-01", "2024-01-31")
-
-    assert "Unable to download daily market data for AAPL" in str(error.value)
-    assert "secret-token" not in str(error.value)
-
-
-def test_provider_treats_empty_download_as_retryable_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        market_data_module,
-        "_current_utc_time",
-        lambda: pd.Timestamp("2024-07-04 00:00:00+00:00"),
-    )
-    provider = YFinanceProvider(lambda **_kwargs: pd.DataFrame())
-
-    with pytest.raises(MarketDataDownloadError, match="daily market data for AAPL"):
-        provider.get_daily_bars("AAPL", "2024-01-01", "2024-01-31")
-    with pytest.raises(MarketDataDownloadError, match="minute market data for AAPL"):
-        provider.get_minute_bars("AAPL", "2024-07-03", 2)
-
-
-def test_normalization_sorts_dates_keeps_last_duplicate_and_removes_bad_prices() -> None:
-    index = pd.DatetimeIndex(
-        [
-            "2024-01-03 16:00:00+00:00",
-            "2024-01-02 09:00:00+00:00",
-            "2024-01-02 16:00:00+00:00",
-            "2024-01-04 16:00:00+00:00",
-            "2024-01-05 16:00:00+00:00",
+    async def reqHistoricalDataAsync(self, contract: Any, **kwargs: Any) -> list[BarData]:
+        self.requests.append(kwargs)
+        if not self.answer:
+            return []
+        end = pd.Timestamp(kwargs["endDateTime"])
+        # IBKR counts a duration's days in sessions.
+        sessions = _sessions_through(str(end.date()), int(kwargs["durationStr"].split()[0]))
+        return [
+            BarData(
+                date=minute.to_pydatetime(),
+                open=100.0,
+                high=101.0,
+                low=99.0,
+                close=100.5,
+                volume=1_000.0,
+            )
+            for session in sessions
+            for minute in XNYS.session_minutes(session)
+            if self.cut is None or minute < self.cut
         ]
+
+
+def _sessions_through(last: str, count: int) -> pd.DatetimeIndex:
+    return XNYS.sessions_window(pd.Timestamp(last), -count)
+
+
+def _minute_bars(
+    monkeypatch: pytest.MonkeyPatch, gateway: FakeGateway, last: str, count: int
+) -> pd.DataFrame:
+    """AAPL's minute bars of the sessions through ``last``, as the cache downloads them."""
+
+    monkeypatch.setattr(ibkr, "IB", gateway)
+    sessions = _sessions_through(last, count)
+    return regular_sessions(download_minutes(("127.0.0.1", 4101), "AAPL", sessions), sessions)
+
+
+def test_ibkr_minute_bars_come_twenty_sessions_a_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    gateway = FakeGateway()
+
+    bars = _minute_bars(monkeypatch, gateway, "2024-07-26", 45)
+
+    assert [(r["endDateTime"].isoformat(), r["durationStr"]) for r in gateway.requests] == [
+        ("2024-06-20T20:00:00+00:00", "20 D"),
+        ("2024-07-19T20:00:00+00:00", "20 D"),
+        ("2024-07-26T20:00:00+00:00", "5 D"),
+    ]
+    assert {(r["barSizeSetting"], r["whatToShow"], r["useRTH"]) for r in gateway.requests} == {
+        ("1 min", "TRADES", True)
+    }
+    assert gateway.connections[0]["readonly"] is True
+    assert gateway.connections[0]["clientId"] > 1
+    assert bar_sessions(bars).unique().equals(_sessions_through("2024-07-26", 45))
+    # 2024-07-03 closes at 13:00.
+    assert len(bars) == 44 * 390 + 210
+    assert bars.index.is_monotonic_increasing
+    assert str(bars.index.tz) == "UTC"
+
+
+@pytest.mark.parametrize("gateway", [FakeGateway(refuse=True), FakeGateway(answer=False)])
+def test_minute_bars_ibkr_did_not_serve_are_a_failed_download(
+    monkeypatch: pytest.MonkeyPatch, gateway: FakeGateway
+) -> None:
+    with pytest.raises(MarketDataDownloadError, match="AAPL"):
+        _minute_bars(monkeypatch, gateway, "2024-07-03", 2)
+
+
+def test_a_session_cut_short_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    gateway = FakeGateway(cut="2024-07-02 19:00:00+00:00")
+
+    with pytest.raises(ValueError, match="2024-07-02 is incomplete"):
+        _minute_bars(monkeypatch, gateway, "2024-07-02", 2)
+
+
+def _alpaca(
+    monkeypatch: pytest.MonkeyPatch, answer: list[pd.Timestamp] | Exception
+) -> tuple[AlpacaMinuteBars, list[StockBarsRequest]]:
+    """An Alpaca that saw a trade of AAPL in these minutes, and the requests made of it."""
+
+    source, asked = AlpacaMinuteBars("key", "secret"), []
+
+    def bars(request: StockBarsRequest) -> BarSet:
+        asked.append(request)
+        if isinstance(answer, Exception):
+            raise answer
+        prices = {"o": 100.0, "h": 101.0, "l": 99.0, "c": 100.5, "v": 1_000, "n": 10, "vw": 100.2}
+        rows = [{"t": minute.isoformat(), **prices} for minute in answer]
+        return BarSet({"AAPL": rows} if rows else {})
+
+    monkeypatch.setattr(source._client, "get_stock_bars", bars)
+    return source, asked
+
+
+def test_alpacas_minutes_without_a_trade_repeat_the_last_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, last = _sessions_through("2024-07-03", 2)
+    # Nothing trades at 10:00 or in the last minute, and Alpaca also has bars of extended hours.
+    quiet = [pd.Timestamp("2024-07-02 14:00", tz="UTC"), XNYS.session_last_minute(last)]
+    minutes = XNYS.sessions_minutes(first, last)
+    after_hours = pd.Timestamp("2024-07-02 21:00", tz="UTC")
+    source, asked = _alpaca(monkeypatch, [*minutes.drop(quiet), after_hours])
+
+    bars = source.get_minute_bars("AAPL", date(2024, 7, 3), 2)
+
+    assert (asked[0].adjustment, asked[0].feed) == ("all", "sip")
+    # 2024-07-03 closes at 13:00.
+    assert [str(asked[0].start), str(asked[0].end)] == [
+        "2024-07-02 13:30:00",
+        "2024-07-03 17:00:00",
+    ]
+    assert bars.index.equals(minutes)
+    assert list(bars.columns) == ["open", "high", "low", "close", "volume"]
+    assert bars.loc[quiet].to_numpy().tolist() == [[100.5, 100.5, 100.5, 100.5, 0.0]] * 2
+    assert (bars.drop(quiet)["volume"] == 1_000).all()
+
+
+def test_an_alpaca_session_without_its_opening_trade_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, last = _sessions_through("2024-07-03", 2)
+    source, _ = _alpaca(monkeypatch, list(XNYS.sessions_minutes(first, last)[1:]))
+
+    with pytest.raises(ValueError, match="2024-07-02 is incomplete"):
+        source.get_minute_bars("AAPL", date(2024, 7, 3), 2)
+
+
+@pytest.mark.parametrize("answer", [[], APIError("invalid symbol"), ConnectionError()])
+def test_minute_bars_alpaca_did_not_serve_are_a_failed_download(
+    monkeypatch: pytest.MonkeyPatch, answer: list[pd.Timestamp] | Exception
+) -> None:
+    source, _ = _alpaca(monkeypatch, answer)
+
+    with pytest.raises(MarketDataDownloadError, match="AAPL"):
+        source.get_minute_bars("AAPL", date(2024, 7, 3), 2)
+
+
+def test_minute_bars_are_adjusted_for_each_later_dividend(monkeypatch: pytest.MonkeyPatch) -> None:
+    bars = _minute_bars(monkeypatch, FakeGateway(), "2024-07-03", 3)
+    # Every fake bar closes at 100.5, so these dividends take 1% and 0.5% of the previous close.
+    dividends = pd.Series({pd.Timestamp("2024-07-02"): 1.005, pd.Timestamp("2024-07-03"): 0.5025})
+
+    adjusted = adjust_for_dividends(bars, dividends)
+
+    by_session = adjusted.groupby(bar_sessions(adjusted))
+    assert (by_session["close"].nunique() == 1).all()
+    assert by_session["close"].first().tolist() == pytest.approx(
+        [100.5 * 0.99 * 0.995, 100.5 * 0.995, 100.5]
     )
-    raw = make_raw_bars(
-        index,
-        opens=[30.0, 10.0, 20.0, 0.0, 50.0],
-        closes=[31.0, 11.0, 21.0, 41.0, np.inf],
-    )
-    raw.loc[index[0], "Volume"] = np.nan
-
-    result = normalize_market_data(raw, "AAPL")
-
-    assert result.bars.index.equals(pd.DatetimeIndex(["2024-01-02", "2024-01-03"]))
-    assert result.bars.index.tz is None
-    assert list(result.bars.columns) == ["open", "high", "low", "close", "volume"]
-    assert result.bars.loc[pd.Timestamp("2024-01-02"), "close"] == 21.0
-    assert result.quality.duplicate_rows_removed == 1
-    assert result.quality.invalid_price_rows_removed == 2
-    assert result.quality.missing_value_counts["volume"] == 1
-    assert result.quality.valid_rows == 2
-    assert result.quality.is_valid is True
-    assert len(result.quality.warnings) >= 3
+    assert by_session["low"].first().iloc[0] == pytest.approx(99.0 * 0.99 * 0.995)
+    assert (adjusted["volume"] == 1_000.0).all()
 
 
-@pytest.mark.parametrize(
-    "raw, message",
-    [
-        (
-            make_raw_bars(
-                ["2024-01-01", "2024-01-02"],
-                opens=[0.0, 2.0],
-                closes=[1.0, 2.0],
-            ),
-            "fewer than two valid daily bars",
-        ),
-    ],
-)
-def test_normalization_rejects_fatal_data(raw: pd.DataFrame, message: str) -> None:
-    with pytest.raises(MarketDataError, match=message) as error:
-        normalize_market_data(raw, "AAPL")
-
-    assert not isinstance(error.value, MarketDataDownloadError)
+def _daily(symbol: str, *dates: str) -> MarketData:
+    return MarketData(symbol, pd.DataFrame({"close": 1.0}, index=pd.DatetimeIndex(dates)))
 
 
-def test_alignment_uses_only_common_dates_and_updates_quality() -> None:
-    asset = normalize_market_data(make_raw_bars(["2024-01-01", "2024-01-02", "2024-01-03"]), "AAPL")
-    benchmark = normalize_market_data(
-        make_raw_bars(["2024-01-02", "2024-01-03", "2024-01-04"]), "SPY"
+def test_a_daily_study_keeps_the_trading_days_both_symbols_have() -> None:
+    study = daily_study(
+        _daily("AAPL", "2024-01-02", "2024-01-03", "2024-01-04"),
+        _daily("SPY", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08"),
     )
 
-    aligned = align_market_data(asset, benchmark)
-
-    expected_index = pd.DatetimeIndex(["2024-01-02", "2024-01-03"])
-    assert aligned.asset.bars.index.equals(expected_index)
-    assert aligned.benchmark.bars.index.equals(expected_index)
-    assert aligned.asset.quality.valid_rows == 2
-    assert aligned.asset.quality.start_date == pd.Timestamp("2024-01-02")
-    assert aligned.asset.quality.end_date == pd.Timestamp("2024-01-03")
-    assert len(aligned.warnings) == 2
-    assert len(asset.bars) == 3
-    assert len(benchmark.bars) == 3
-
-
-def test_alignment_rejects_an_insufficient_intersection() -> None:
-    asset = normalize_market_data(make_raw_bars(["2024-01-01", "2024-01-02"]), "AAPL")
-    benchmark = normalize_market_data(make_raw_bars(["2024-01-02", "2024-01-03"]), "SPY")
-
-    with pytest.raises(MarketDataError, match="fewer than two common trading days"):
-        align_market_data(asset, benchmark)
-
-
-def test_asset_statistics_use_n_minus_one_periods_and_sample_volatility() -> None:
-    data = normalize_market_data(
-        make_raw_bars(
-            ["2024-01-01", "2024-01-02", "2024-01-03"],
-            opens=[100.0, 110.0, 99.0],
-            closes=[100.0, 110.0, 99.0],
-        ),
-        "AAPL",
+    common = pd.DatetimeIndex(["2024-01-03", "2024-01-04"])
+    assert study.asset.bars.index.equals(common)
+    assert study.benchmark is not None and study.benchmark.bars.index.equals(common)
+    assert study.warnings == (
+        DataWarning("alignment_removed", "AAPL", 1),
+        DataWarning("alignment_removed", "SPY", 2),
     )
 
-    statistics = calculate_asset_statistics(data)
 
-    assert statistics.observations == 3
-    assert statistics.start_date == pd.Timestamp("2024-01-01")
-    assert statistics.end_date == pd.Timestamp("2024-01-03")
-    assert statistics.total_return == pytest.approx(-0.01)
-    assert statistics.annualized_return == pytest.approx(0.99**126 - 1.0)
-    assert statistics.annualized_volatility == pytest.approx(
-        pd.Series([0.1, -0.1]).std(ddof=1) * np.sqrt(252.0)
+def test_a_study_against_the_asset_itself_says_so() -> None:
+    spy = _daily("SPY", "2024-01-02", "2024-01-03")
+
+    assert daily_study(spy, spy).warnings == (DataWarning("same_asset_and_benchmark", "SPY"),)
+    assert daily_study(spy, None).warnings == ()
+
+
+def test_a_minute_study_counts_the_minutes_without_a_bar() -> None:
+    minutes = XNYS.sessions_minutes("2024-07-01", "2024-07-02")
+    bars = pd.DataFrame({"close": 1.0}, index=minutes)
+
+    assert minute_study("AAPL", bars, 1).warnings == ()
+    assert minute_study("AAPL", bars.drop(minutes[[5, 400]]), 1).warnings == (
+        DataWarning("minute_bars_missing", "AAPL", 2),
     )
-    assert statistics.max_drawdown == pytest.approx(-0.1)
-
-
-def test_asset_statistics_return_none_when_sample_volatility_is_undefined() -> None:
-    data = normalize_market_data(
-        make_raw_bars(
-            ["2024-01-01", "2024-01-02"],
-            opens=[100.0, 101.0],
-            closes=[100.0, 101.0],
-        ),
-        "AAPL",
-    )
-
-    assert calculate_asset_statistics(data).annualized_volatility is None

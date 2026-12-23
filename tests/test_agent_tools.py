@@ -1,300 +1,149 @@
-"""Tests for the fixed, strict StructuredTool boundary."""
+"""What each step offers the Agents, and one Tool call's arguments, bookkeeping, and events."""
 
 from __future__ import annotations
 
-from datetime import date
-from types import SimpleNamespace
+import json
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
+from conftest import make_goal, moving_average_parameters
 from langchain.tools import ToolRuntime
 from langchain_core.messages import ToolMessage
-from langchain_core.tools import StructuredTool
-from langgraph.types import Command
 from pydantic import ValidationError
 
-import tragent.research.agent.tools as tools_module
-from tragent.research.agent.models import AgentBudget, ResearchGoal, ToolObservation
-from tragent.research.agent.tools import (
-    RunBacktestArgs,
-    SubmitResearchDraftArgs,
-    build_research_tools,
+from tragent.research.agent.models import (
+    MAX_CRITIC_AGENT_STEPS,
+    MAX_CRITIC_TOOL_CALLS,
+    AgentBudget,
 )
-from tragent.research.agent.workspace import ResearchGraphContext, ResearchWorkspace
+from tragent.research.agent.tools import (
+    TOOLS,
+    SubmitCriticReviewArgs,
+    SubmitLockReviewArgs,
+    offered_tools,
+)
+from tragent.research.agent.workspace import LockRound, ResearchGraphContext, ResearchWorkspace
 
 FINGERPRINT = "a" * 64
-TOOL_NAMES = (
-    "get_market_data",
-    "calculate_asset_statistics",
-    "run_backtest",
-    "analyze_drawdown",
-    "compare_with_benchmark",
-    "search_market_context",
-    "submit_research_draft",
-)
+MA = moving_average_parameters(20, 100)
 
 
-@pytest.fixture
-def runtime_spy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> tuple[ResearchWorkspace, list[tuple[str, object, dict]]]:
-    workspace = ResearchWorkspace(
-        goal=ResearchGoal(
-            objective="Exercise the Tool boundary.",
-            symbol="AAPL",
-            start_date=date(2024, 1, 1),
-            end_date=date(2024, 6, 30),
-            allowed_strategies=("moving_average", "rsi", "macd"),
-        ),
-        budget=AgentBudget(),
-    )
-    calls: list[tuple[str, object, dict]] = []
-    operations: dict[str, Any] = {}
-
-    for tool_name in TOOL_NAMES:
-
-        def operation(
-            received_workspace: object,
-            *,
-            _tool_name: str = tool_name,
-            **arguments: object,
-        ) -> ToolObservation:
-            calls.append((_tool_name, received_workspace, arguments))
-            return ToolObservation(
-                tool_name=_tool_name,
-                status="success",
-                summary=f"{_tool_name} completed.",
-            )
-
-        operations[tool_name] = operation
-
-    monkeypatch.setattr(tools_module, "runtime", SimpleNamespace(**operations))
-    return workspace, calls
+def study(**work: object) -> ResearchWorkspace:
+    return ResearchWorkspace(goal=make_goal(), budget=AgentBudget(), **work)
 
 
-def _tools_by_name() -> dict[str, StructuredTool]:
-    return {tool.name: tool for tool in build_research_tools()}
+def reviewed() -> ResearchWorkspace:
+    """A study whose proposal is with the Critic."""
+
+    proposal = LockRound(round=1, selected_fingerprint=FINGERPRINT, rationale="It traded the most.")
+    return study(active_agent="critic", lock_rounds=[proposal])
 
 
-def _call(
-    tool: StructuredTool,
-    workspace: ResearchWorkspace,
-    arguments: dict[str, object],
-    events: list[object] | None = None,
+def call(
+    workspace: ResearchWorkspace, name: str, events: list[dict] | None = None, **arguments: object
 ) -> Any:
     """Invoke a Tool the way ToolNode does, with the injected ToolRuntime."""
 
-    tool_call_id = f"call-{tool.name}"
     runtime = ToolRuntime(
         state={"workspace": workspace.model_dump(mode="json")},
         context=ResearchGraphContext(
-            model=MagicMock(), provider=MagicMock(), artifacts="research/t"
+            provider=None, minute_bars=None, artifacts="research/t", retriever=None
         ),
         config={},
         stream_writer=(events if events is not None else []).append,
-        tool_call_id=tool_call_id,
+        tool_call_id="call-1",
         store=None,
     )
-    return tool.invoke(
-        {
-            "name": tool.name,
-            "args": {**arguments, "tool_runtime": runtime},
-            "id": tool_call_id,
-            "type": "tool_call",
-        }
-    )
-
-
-def test_builds_the_research_agent_toolset(runtime_spy) -> None:
-    tools = build_research_tools()
-
-    assert tuple(tool.name for tool in tools) == TOOL_NAMES
-    run_backtest_description = next(
-        tool.description for tool in tools if tool.name == "run_backtest"
-    )
-    for parameter_name in ("short_window", "rsi_window", "fast_period"):
-        assert parameter_name in run_backtest_description
-
-
-@pytest.mark.parametrize("bad_value", [True, float("nan")])
-def test_strategy_parameters_are_strict_numbers(bad_value: object) -> None:
-    with pytest.raises(ValidationError):
-        RunBacktestArgs.model_validate(
-            {
-                "stage": "training",
-                "strategy_name": "moving_average",
-                "parameters": {"short_window": bad_value, "long_window": 100},
-            }
-        )
-
-    parsed = RunBacktestArgs.model_validate(
-        {
-            "stage": "training",
-            "strategy_name": "rsi",
-            "parameters": {
-                "rsi_window": 14,
-                "entry_threshold": 30.0,
-                "exit_threshold": 70,
-            },
-        }
-    )
-    assert parsed.parameters == {
-        "rsi_window": 14,
-        "entry_threshold": 30.0,
-        "exit_threshold": 70,
-    }
-
-
-def test_strategy_parameter_mapping_cannot_be_empty() -> None:
-    with pytest.raises(ValidationError):
-        RunBacktestArgs.model_validate(
-            {
-                "stage": "training",
-                "strategy_name": "moving_average",
-                "parameters": {},
-            }
-        )
-
-
-@pytest.mark.parametrize("policy", ["intraday_rsi", "rsi_price_exit", "rsi_vwap_exit"])
-def test_fixed_policy_tool_accepts_only_empty_parameters(runtime_spy, policy) -> None:
-    workspace, calls = runtime_spy
-    args = {"stage": "training", "strategy_name": policy, "parameters": {}}
-    _call(_tools_by_name()["run_backtest"], workspace, args)
-    assert calls[-1][0] == "run_backtest"
-    assert calls[-1][2] == {**args, "selected_fingerprint": None}
-    with pytest.raises(ValidationError, match="fixed intraday"):
-        RunBacktestArgs.model_validate({**args, "parameters": {"rsi_window": 7}})
+    tool = next(tool for tool in TOOLS if tool.name == name)
+    arguments["tool_runtime"] = runtime
+    return tool.invoke({"name": name, "args": arguments, "id": "call-1", "type": "tool_call"})
 
 
 @pytest.mark.parametrize(
-    "payload",
+    ("arguments", "problem"),
     [
-        {"stage": "training"},
-        {
-            "stage": "final",
-            "strategy_name": "moving_average",
-            "parameters": {"short_window": 20, "long_window": 100},
-        },
-    ],
-)
-def test_run_backtest_schema_rejects_invalid_stage_combinations(payload: dict) -> None:
-    with pytest.raises(ValidationError):
-        RunBacktestArgs.model_validate(payload)
-
-
-def test_run_backtest_schema_accepts_training_and_tested_final_candidate() -> None:
-    training = RunBacktestArgs.model_validate(
-        {
-            "stage": "training",
-            "strategy_name": "moving_average",
-            "parameters": {"short_window": 20, "long_window": 100},
-        }
-    )
-    selected = RunBacktestArgs.model_validate(
-        {"stage": "final", "selected_fingerprint": FINGERPRINT}
-    )
-    assert training.stage == "training"
-    assert selected.selected_fingerprint == FINGERPRINT
-
-
-def test_submit_schema_enforces_terminal_text_and_selected_fingerprint() -> None:
-    with pytest.raises(ValidationError, match="selected_fingerprint"):
-        SubmitResearchDraftArgs.model_validate(
-            {"outcome": "selected", "conclusion": "Choose the candidate."}
-        )
-    with pytest.raises(ValidationError):
-        SubmitResearchDraftArgs.model_validate(
-            {
-                "outcome": "no_strategy",
-                "selected_fingerprint": FINGERPRINT,
-                "conclusion": "   ",
-            }
-        )
-    with pytest.raises(ValidationError, match="at least 1 character"):
-        SubmitResearchDraftArgs.model_validate(
-            {
-                "outcome": "no_strategy",
-                "conclusion": "No candidate qualified.",
-                "limitations": ["   "],
-            }
-        )
-
-    parsed = SubmitResearchDraftArgs.model_validate(
-        {
-            "outcome": "selected",
-            "selected_fingerprint": FINGERPRINT,
-            "conclusion": "  Choose the frozen candidate.  ",
-            "limitations": ["Daily bars only."],
-        }
-    )
-    assert parsed.conclusion == "Choose the frozen candidate."
-    assert parsed.limitations == ("Daily bars only.",)
-
-
-@pytest.mark.parametrize(
-    ("tool_name", "arguments"),
-    [
-        ("get_market_data", {}),
-        ("calculate_asset_statistics", {}),
+        ({"strategy_name": "rule", "rule": MA}, "a rule needs its rule and hypothesis"),
+        ({"strategy_name": "intraday_rsi", "rule": MA}, "fixed intraday policies take no rule"),
+        ({"strategy_name": "rule", "rule": {**MA, "stop": {}}, "hypothesis": "x"}, "rule.stop"),
+        ({"strategy_name": "rule", "rule": {**MA, "name": " "}, "hypothesis": "x"}, "rule.name"),
         (
-            "run_backtest",
-            {
-                "stage": "training",
-                "strategy_name": "moving_average",
-                "parameters": {"short_window": 20, "long_window": 100},
-            },
-        ),
-        ("analyze_drawdown", {"fingerprint": FINGERPRINT, "segment": "training"}),
-        ("compare_with_benchmark", {"fingerprint": FINGERPRINT, "segment": "test"}),
-        (
-            "search_market_context",
-            {"queries": {"sec": "recent risk disclosures"}},
+            {"strategy_name": "rule", "rule": {**MA, "long_exit": None}, "hypothesis": "x"},
+            "the long side needs both an entry and an exit condition",
         ),
         (
-            "submit_research_draft",
             {
-                "outcome": "no_strategy",
-                "selected_fingerprint": FINGERPRINT,
-                "conclusion": "No candidate met the confirmed objective.",
-                "limitations": ["Daily bars only."],
+                "strategy_name": "rule",
+                "rule": {**MA, "long_entry": {"op": "above", "args": ["close", 1]}},
+                "hypothesis": "x",
             },
+            "above",
         ),
     ],
 )
-def test_full_tool_call_preserves_protocol_and_delegates_once(
-    runtime_spy,
-    tool_name: str,
-    arguments: dict[str, object],
+def test_arguments_the_schema_refuses_come_back_with_the_problem(
+    arguments: dict[str, object], problem: str
 ) -> None:
-    workspace, calls = runtime_spy
-    events: list[object] = []
+    answer = call(study(), "run_training_backtest", **arguments)
 
-    result = _call(_tools_by_name()[tool_name], workspace, arguments, events)
+    assert isinstance(answer, ToolMessage)
+    observation = json.loads(answer.content)
+    assert observation["status"] == "rejected"
+    assert problem in observation["summary"]
 
-    assert isinstance(result, Command)
-    message = result.update["messages"][0]
-    assert isinstance(message, ToolMessage)
-    assert message.tool_call_id == f"call-{tool_name}"
-    observation = ToolObservation.model_validate_json(message.content)
-    assert observation.tool_name == tool_name
-    assert observation.status == "success"
-    assert len(calls) == 1
-    assert calls[0][0] == tool_name
-    assert isinstance(calls[0][1], ResearchWorkspace)
-    expected_runtime_arguments = dict(arguments)
-    if tool_name == "run_backtest":
-        expected_runtime_arguments["selected_fingerprint"] = None
-    elif tool_name == "submit_research_draft":
-        expected_runtime_arguments["limitations"] = tuple(arguments["limitations"])
-        expected_runtime_arguments["market_context_summary"] = None
-    elif tool_name == "search_market_context":
-        expected_runtime_arguments["revision_reason"] = None
-    assert calls[0][2] == expected_runtime_arguments
+
+def test_a_tool_call_is_counted_journaled_and_streamed() -> None:
+    events: list[dict] = []
+    rationale = "It traded the most."
+
+    result = call(
+        reviewed().model_copy(update={"agent_steps": 3}),
+        "submit_lock_review",
+        events,
+        verdict="revise",
+        summary="Too few trades.",
+        required_revision="Train a rule that trades more.",
+    )
+
     updated = ResearchWorkspace.model_validate(result.update["workspace"])
-    assert updated.tool_calls == 1
-    assert [(record.tool_name, record.observation) for record in updated.journal] == [
-        (tool_name, observation)
-    ]
-    assert [event["kind"] for event in events] == ["tool", "observation"]
+    # The Critic's call counts against its own review, and hands the study back.
+    (review,) = updated.lock_rounds
+    assert (review.tool_calls, updated.tool_calls) == (1, 0)
+    assert review.rationale == rationale
+    assert updated.active_agent == "research"
+    (record,) = review.journal
+    assert record.tool_name == "submit_lock_review"
+    assert record.arguments["required_revision"] == "Train a rule that trades more."
+    (message,) = result.update["messages"]
+    assert message.tool_call_id == "call-1"
+    assert json.loads(message.content) == record.observation.model_dump(mode="json")
+    before, after = events
+    assert before["tool_name"] == after["tool_name"] == "submit_lock_review"
+    assert before["source"] == after["source"] == "critic_agent"
+    assert before["activity"] is None
+    assert after["activity"]["text"] == "Train a rule that trades more."
+
+
+def test_the_model_sees_no_runtime_argument() -> None:
+    for tool in TOOLS:
+        assert "tool_runtime" not in tool.tool_call_schema.model_json_schema()["properties"]
+
+
+def test_the_critics_last_call_is_its_verdict() -> None:
+    workspace = reviewed()
+    (review,) = workspace.lock_rounds
+    assert offered_tools(workspace) == ("analyze_drawdown", "submit_lock_review")
+
+    review.tool_calls = MAX_CRITIC_TOOL_CALLS - 1
+    assert offered_tools(workspace) == ("submit_lock_review",)
+
+    review.tool_calls, review.agent_steps = 0, MAX_CRITIC_AGENT_STEPS
+    assert offered_tools(workspace) == ("submit_lock_review",)
+
+
+@pytest.mark.parametrize("schema", [SubmitLockReviewArgs, SubmitCriticReviewArgs])
+def test_a_revision_names_its_changes_and_an_accepted_review_none(schema: type) -> None:
+    assert schema(verdict="revise", summary="Incomplete.", required_revision="Do more.")
+    with pytest.raises(ValidationError, match="revise requires"):
+        schema(verdict="revise", summary="Incomplete.")
+    with pytest.raises(ValidationError, match="nothing to revise"):
+        schema(verdict="accept", summary="Complete.", required_revision="Do more.")

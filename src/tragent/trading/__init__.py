@@ -1,1 +1,1 @@
-"""Trading: each user's IBKR paper account, reached through a Gateway the platform runs for them."""
+"""Trading: orders and deployed strategies on each user's paper accounts, and their trade history."""

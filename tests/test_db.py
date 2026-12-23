@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from conftest import make_test_settings
 from pydantic import SecretStr
 
@@ -18,16 +19,22 @@ def _settings() -> Settings:
         postgres_user="trading",
         postgres_password=SecretStr("database-secret"),
         postgres_database="research",
-        redis_host="localhost",
-        redis_port=6379,
-        postgres_pool_min_size=2,
+        redis_url="redis://localhost:6379/0",
         postgres_pool_max_size=12,
-        postgres_pool_timeout_seconds=15.0,
     )
 
 
+@pytest.mark.parametrize(
+    ("name", "build"),
+    [
+        ("ConnectionPool", db_module.build_connection_pool),
+        ("AsyncConnectionPool", db_module.build_async_connection_pool),
+    ],
+)
 def test_build_connection_pool_is_lazy_and_configured(
     monkeypatch: Any,
+    name,
+    build,
 ) -> None:
     captured: dict[str, Any] = {}
 
@@ -37,14 +44,13 @@ def test_build_connection_pool_is_lazy_and_configured(
         def __init__(self, **kwargs: Any) -> None:
             captured.update(kwargs)
 
-    monkeypatch.setattr(db_module, "ConnectionPool", FakeConnectionPool)
+    monkeypatch.setattr(db_module, name, FakeConnectionPool)
 
-    pool = db_module.build_connection_pool(_settings())
+    pool = build(_settings())
 
     assert isinstance(pool, FakeConnectionPool)
-    assert captured["min_size"] == 2
+    assert captured["min_size"] == 1
     assert captured["max_size"] == 12
-    assert captured["timeout"] == 15.0
     assert captured["open"] is False
     assert captured["check"] is FakeConnectionPool.check_connection
     assert captured["name"] == "trading-postgres"

@@ -1,1 +1,1 @@
-"""FastAPI presentation for the existing Agent research application."""
+"""The FastAPI application: sign-in, the status page, Diagnostics, and every feature's routes."""

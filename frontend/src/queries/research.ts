@@ -1,14 +1,15 @@
 import { onScopeDispose, ref, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import { useMutation, useQuery, useQueryCache } from '@pinia/colada'
 
-import { api, unwrap, watchTaskEvents } from '@/api/client'
-import type { ResearchTaskView, ResumeResearchRequest } from '@/api/types'
-import { errorMessage } from '@/lib/errors'
+import { api, ApiError, unwrap, watchTaskEvents } from '@/api/client'
+import type { AgentEvent, ResearchTaskView, ResumeResearchRequest } from '@/api/types'
+import { statusKey } from '@/queries/status'
 
 export const PAGE_SIZE = 20
 
-export const researchKeys = {
+const researchKeys = {
   list: (offset: number) => ['research', 'list', offset],
+  unfinished: ['research', 'unfinished'],
   task: (threadId: string) => ['research', 'task', threadId],
   report: (threadId: string) => ['research', 'report', threadId],
 }
@@ -27,7 +28,20 @@ export const useTaskList = (offset: MaybeRefOrGetter<number>) =>
     placeholderData: (previous) => previous,
   })
 
-export const useTask = (threadId: MaybeRefOrGetter<string>) =>
+/** Every task still waiting on the user or running, wherever it falls in the history. */
+export const useUnfinishedTasks = () =>
+  useQuery({
+    key: researchKeys.unfinished,
+    query: ({ signal }) => unwrap(api.GET('/api/research/unfinished', { signal })),
+  })
+
+// The task lists, after a task starts or a decision on one reaches the worker.
+const invalidateLists = (cache: ReturnType<typeof useQueryCache>) => {
+  void cache.invalidateQueries({ key: ['research', 'list'] })
+  void cache.invalidateQueries({ key: researchKeys.unfinished })
+}
+
+const useTask = (threadId: MaybeRefOrGetter<string>) =>
   useQuery({
     key: () => researchKeys.task(toValue(threadId)),
     query: ({ signal }) =>
@@ -39,9 +53,11 @@ export const useTask = (threadId: MaybeRefOrGetter<string>) =>
       ),
   })
 
-export const useReport = (threadId: MaybeRefOrGetter<string>) =>
+/** A finished task's report, loaded once the task has one. */
+export const useReport = (threadId: MaybeRefOrGetter<string>, enabled: () => boolean) =>
   useQuery({
     key: () => researchKeys.report(toValue(threadId)),
+    enabled,
     query: ({ signal }) =>
       unwrap(
         api.GET('/api/research/{thread_id}/report', {
@@ -57,7 +73,8 @@ export const useStartResearch = () => {
     mutation: (request: string) => unwrap(api.POST('/api/research', { body: { request } })),
     onSuccess: (task) => {
       cache.setQueryData(researchKeys.task(task.thread_id), task)
-      void cache.invalidateQueries({ key: ['research', 'list'] })
+      invalidateLists(cache)
+      void cache.invalidateQueries({ key: statusKey })
     },
   })
 }
@@ -72,7 +89,10 @@ export const useResumeResearch = (threadId: MaybeRefOrGetter<string>) => {
           body,
         }),
       ),
-    onSuccess: (task) => cache.setQueryData(researchKeys.task(task.thread_id), task),
+    onSuccess: (task) => {
+      cache.setQueryData(researchKeys.task(task.thread_id), task)
+      invalidateLists(cache)
+    },
   })
 }
 
@@ -80,46 +100,52 @@ export const useResumeResearch = (threadId: MaybeRefOrGetter<string>) => {
 export const useLiveTask = (threadId: MaybeRefOrGetter<string>) => {
   const cache = useQueryCache()
   const task = useTask(threadId)
-  const latestMessage = ref<string | null>(null)
-  const streamError = ref<string | null>(null)
-  const streaming = ref(false)
+  const latestEvent = ref<AgentEvent | null>(null)
+  // The cause, worded where it is shown so it follows the language.
+  const streamError = ref<unknown>(null)
   let controller: AbortController | null = null
 
   const stop = () => {
     controller?.abort()
     controller = null
-    streaming.value = false
   }
 
   const follow = async (id: string) => {
     const current = new AbortController()
     controller = current
-    streaming.value = true
     streamError.value = null
     const key = researchKeys.task(id)
     try {
       await watchTaskEvents(id, current.signal, (event) => {
         if (event.type === 'agent') {
-          latestMessage.value = event.data.message
-          const status = event.data.agent_status
-          if (status) {
+          latestEvent.value = event.data
+          const { progress, activity } = event.data
+          // Progress comes from research, so a goal the page still shows as waiting was confirmed.
+          if (progress) {
             cache.setQueryData<ResearchTaskView | undefined>(key, (view) =>
-              view ? { ...view, ...status } : view,
+              view
+                ? {
+                    ...view,
+                    status: 'running',
+                    progress,
+                    activity: activity ? [...view.activity, activity] : view.activity,
+                  }
+                : view,
             )
           }
         } else if (event.type === 'result') {
+          // The run reached a pause or an end, which the lists and the header count show too.
           cache.setQueryData(key, event.data)
+          invalidateLists(cache)
+          void cache.invalidateQueries({ key: statusKey })
         } else {
-          throw new Error(event.data.detail)
+          throw new ApiError(0, event.data.detail.code, event.data.detail.params)
         }
       })
     } catch (cause) {
-      if (!current.signal.aborted) streamError.value = errorMessage(cause)
+      if (!current.signal.aborted) streamError.value = cause
     } finally {
-      if (controller === current) {
-        controller = null
-        streaming.value = false
-      }
+      if (controller === current) controller = null
     }
   }
 
@@ -128,7 +154,7 @@ export const useLiveTask = (threadId: MaybeRefOrGetter<string>) => {
     ([id, runState], previous) => {
       if (previous && previous[0] !== id) {
         stop()
-        latestMessage.value = null
+        latestEvent.value = null
       }
       // The server closes the stream once the run ends; a new run opens a new one.
       if (runState && !controller) void follow(id)
@@ -137,7 +163,5 @@ export const useLiveTask = (threadId: MaybeRefOrGetter<string>) => {
   )
   onScopeDispose(stop)
 
-  return { task, latestMessage, streamError, streaming }
+  return { task, latestEvent, streamError }
 }
-
-export const useDiagnostics = () => useMutation({ mutation: () => unwrap(api.POST('/api/doctor')) })

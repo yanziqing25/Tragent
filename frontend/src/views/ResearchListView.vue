@@ -1,56 +1,60 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { ArrowRight, ChartLine, CircleAlert, LoaderCircle } from '@lucide/vue'
+import { ArrowRight, ChartLine, ChevronLeft, ChevronRight } from '@lucide/vue'
 
+import type { ResearchTaskSummary, TaskStatus } from '@/api/types'
+import ChipButton from '@/components/ChipButton.vue'
+import PageFrame from '@/components/PageFrame.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
-import { Alert, AlertDescription } from '@/components/ui/alert'
-import { Button } from '@/components/ui/button'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableEmpty,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table'
+import { Alert } from '@/components/ui/alert'
+import { Button, buttonVariants } from '@/components/ui/button'
+import { Card, CardHeader } from '@/components/ui/card'
+import { EmptyState } from '@/components/ui/empty'
+import { Field } from '@/components/ui/field'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
+import { t } from '@/i18n'
 import { errorMessage } from '@/lib/errors'
-import { formatUpdated } from '@/lib/formatters'
-import { CRITIC_VERDICT } from '@/lib/status'
-import { PAGE_SIZE, useStartResearch, useTaskList } from '@/queries/research'
+import { formatPercent, formatUpdated, signTone } from '@/lib/formatters'
+import { taskStatus } from '@/lib/status'
+import { PAGE_SIZE, useStartResearch, useTaskList, useUnfinishedTasks } from '@/queries/research'
 
 const MAX_REQUEST = 2000
-const EXAMPLES = [
-  {
-    label: 'AAPL · daily RSI · H1 2024 vs SPY',
-    prompt:
-      'Compare RSI strategies for AAPL on daily bars from 2024-01-01 to 2024-06-30 against SPY.',
-  },
-  {
-    label: 'MSFT · daily MACD · 2024',
-    prompt:
-      'Evaluate a MACD strategy for MSFT on daily bars from 2024-01-01 to 2024-12-31 against SPY with a 30% maximum drawdown.',
-  },
-  {
-    label: 'ZS · 1-minute RSI exits · 2 + 1 sessions',
-    prompt:
-      'Compare the fixed intraday RSI exit policies for ZS on 1-minute bars, training on 2 sessions and testing on 1.',
-  },
-]
+const EXAMPLES = ['rsi', 'macd', 'intraday'] as const
 
 const router = useRouter()
 const request = ref('')
 const offset = ref(0)
 const tasks = useTaskList(offset)
+const unfinished = useUnfinishedTasks()
 const start = useStartResearch()
-const page = computed(() => offset.value / PAGE_SIZE + 1)
-const rows = computed(() => tasks.data.value ?? [])
+// What a task waiting on the user asks of them.
+const ASKS: Partial<Record<TaskStatus, string>> = {
+  awaiting_clarification: 'research.answer',
+  awaiting_confirmation: 'research.reviewGoal',
+}
+const ACTIVE: TaskStatus[] = ['awaiting_clarification', 'awaiting_confirmation', 'running']
+
+const card = (task: ResearchTaskSummary) => ({
+  ...task,
+  state: taskStatus(task),
+  // A decision the user already made is with the worker.
+  ask: !task.run_state && ASKS[task.status] ? t(ASKS[task.status]!) : null,
+})
+const rows = computed(() => (tasks.data.value ?? []).map(card))
+// The unfinished tasks lead the first page: those waiting on the user first, then the running.
+const active = computed(() =>
+  offset.value
+    ? []
+    : (unfinished.data.value ?? []).map(card).sort((a, b) => Number(!!b.ask) - Number(!!a.ask)),
+)
+const history = computed(() => rows.value.filter((task) => !ACTIVE.includes(task.status)))
+const paged = computed(() => offset.value > 0 || rows.value.length === PAGE_SIZE)
 
 const submit = async () => {
   const text = request.value.trim()
-  if (!text || start.isLoading.value) return
+  if (!text) return
   const task = await start.mutateAsync(text).catch(() => null)
   if (!task) return
   request.value = ''
@@ -59,150 +63,185 @@ const submit = async () => {
 </script>
 
 <template>
-  <main class="mx-auto flex max-w-(--container-app) flex-col gap-10 px-6 pt-10 pb-16">
-    <section aria-labelledby="new-research" class="flex animate-rise flex-col gap-3.5">
-      <div class="flex flex-col gap-1">
-        <h1 id="new-research" class="text-[26px] font-semibold tracking-tight">Research</h1>
-        <p class="text-muted-foreground">
-          Describe one study of a US stock or ETF. You confirm the parsed goal before any data is
-          loaded.
-        </p>
-      </div>
-      <form
-        class="flex flex-col gap-3 rounded-xl border border-border p-4 shadow-[0_1px_2px_rgb(0_0_0/0.04)] transition-shadow duration-200 focus-within:shadow-[0_1px_2px_rgb(0_0_0/0.04),0_8px_24px_rgb(0_0_0/0.06)]"
-        @submit.prevent="submit"
-      >
-        <label for="request" class="font-medium">New research request</label>
+  <PageFrame :title="t('research.title')">
+    <TransitionGroup
+      v-if="active.length"
+      tag="ul"
+      name="list"
+      :aria-label="t('research.inProgress')"
+      class="grid animate-rise grid-cols-[repeat(auto-fill,minmax(min(100%,20rem),1fr))] gap-4 [animation-delay:40ms]"
+    >
+      <li v-for="task in active" :key="task.thread_id">
+        <Card
+          as-child
+          raised
+          class="flex h-full flex-col gap-2.5 transition-colors duration-150 hover:border-input"
+        >
+          <RouterLink :to="{ name: 'task', params: { threadId: task.thread_id } }">
+            <span class="flex items-center justify-between gap-3">
+              <StatusBadge :tone="task.state.tone" :pulse="task.state.pulse">
+                {{ task.state.label }}
+              </StatusBadge>
+              <span class="figures text-small text-faint">
+                {{ formatUpdated(task.updated_at) }}
+              </span>
+            </span>
+            <span class="text-md font-semibold">{{ task.request_summary }}</span>
+            <span v-if="task.ask" class="mt-auto flex justify-end pt-1">
+              <span :class="buttonVariants({ size: 'sm' })">
+                {{ task.ask }}
+                <ArrowRight />
+              </span>
+            </span>
+            <span
+              v-else-if="task.state.pulse"
+              aria-hidden="true"
+              class="relative mt-auto h-[3px] overflow-hidden rounded-full bg-info-soft"
+            >
+              <span class="absolute inset-y-0 left-0 w-2/5 animate-slide rounded-full bg-brand" />
+            </span>
+          </RouterLink>
+        </Card>
+      </li>
+    </TransitionGroup>
+
+    <Card
+      as="form"
+      @submit.prevent="submit"
+      class="flex animate-rise flex-col gap-3 transition-shadow duration-200 [animation-delay:60ms] focus-within:shadow-raised"
+    >
+      <Field :label="t('research.newRequest')" class="gap-3">
         <Textarea
-          id="request"
           v-model="request"
-          :rows="4"
+          :rows="3"
           :maxlength="MAX_REQUEST"
           :disabled="start.isLoading.value"
-          class="min-h-26"
-          placeholder="e.g. Compare RSI strategies for AAPL on daily bars from 2024-01-01 to 2024-06-30 against SPY, with a 20% drawdown limit."
+          class="min-h-20"
+          :placeholder="t('research.placeholder')"
           @keydown.enter.ctrl.prevent="submit"
           @keydown.enter.meta.prevent="submit"
         />
-        <Alert v-if="start.error.value" variant="destructive">
-          <CircleAlert />
-          <AlertDescription>{{ errorMessage(start.error.value) }}</AlertDescription>
-        </Alert>
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="text-[13px] text-faint">Examples</span>
-          <button
-            v-for="example in EXAMPLES"
-            :key="example.label"
-            type="button"
-            class="inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-full border border-border px-2.5 text-[13px] text-muted-foreground transition-colors duration-150 hover:border-input hover:text-foreground"
-            @click="request = example.prompt"
-          >
-            <ChartLine class="size-3" />
-            {{ example.label }}
-          </button>
-        </div>
-        <div class="flex items-center justify-end gap-3">
-          <span class="text-[13px] text-faint tabular-nums"
-            >{{ request.length }} / {{ MAX_REQUEST }}</span
-          >
-          <span class="hidden items-center gap-1 text-xs text-faint sm:inline-flex">
-            <kbd
-              class="rounded border border-b-2 border-border bg-surface px-1.5 font-mono text-[11px]"
-              >Ctrl</kbd
-            >
-            <kbd
-              class="rounded border border-b-2 border-border bg-surface px-1.5 font-mono text-[11px]"
-              >↵</kbd
-            >
+      </Field>
+      <Alert v-if="start.error.value" variant="destructive">
+        {{ errorMessage(start.error.value) }}
+      </Alert>
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-small text-faint">{{ t('research.examples') }}</span>
+        <ChipButton
+          v-for="example in EXAMPLES"
+          :key="example"
+          @click="request = t(`research.exampleList.${example}.prompt`)"
+        >
+          <ChartLine />
+          {{ t(`research.exampleList.${example}.label`) }}
+        </ChipButton>
+        <span class="flex flex-1 items-center justify-end gap-3">
+          <span class="figures text-small whitespace-nowrap text-faint">
+            {{ request.length }} / {{ MAX_REQUEST }}
           </span>
-          <Button type="submit" :disabled="!request.trim() || start.isLoading.value">
-            <LoaderCircle v-if="start.isLoading.value" class="animate-spin" />
-            Start research
+          <span class="hidden items-center gap-1 text-xs text-faint lg:inline-flex">
+            <kbd
+              v-for="key in ['Ctrl', '↵']"
+              :key="key"
+              class="rounded border border-b-2 border-border bg-surface px-1.5 font-mono text-2xs"
+            >
+              {{ key }}
+            </kbd>
+          </span>
+          <Button type="submit" :disabled="!request.trim()" :loading="start.isLoading.value">
+            {{ t('research.start') }}
           </Button>
-        </div>
-      </form>
-    </section>
+        </span>
+      </div>
+    </Card>
 
     <section
       aria-labelledby="history"
-      class="flex animate-rise flex-col gap-3 [animation-delay:80ms]"
+      class="flex animate-rise flex-col gap-3 [animation-delay:100ms]"
     >
-      <div class="flex items-baseline justify-between gap-3">
-        <h2 id="history" class="text-base font-semibold">History</h2>
-        <span class="text-[13px] text-faint">Tasks keep running after you close this page.</span>
-      </div>
       <Alert v-if="tasks.error.value" variant="destructive">
-        <CircleAlert />
-        <AlertDescription>{{ errorMessage(tasks.error.value) }}</AlertDescription>
+        {{ errorMessage(tasks.error.value) }}
       </Alert>
-      <div class="overflow-x-auto rounded-xl border border-border">
-        <Table class="min-w-220">
-          <TableHeader>
-            <TableRow>
-              <TableHead>Request</TableHead>
-              <TableHead>Status</TableHead>
-              <TableHead>Last action</TableHead>
-              <TableHead>Critic</TableHead>
-              <TableHead>Updated</TableHead>
-              <TableHead class="text-right"><span class="sr-only">Report</span></TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            <TableRow v-for="task in rows" :key="task.thread_id">
-              <TableCell class="max-w-90">
-                <RouterLink
-                  :to="{ name: 'task', params: { threadId: task.thread_id } }"
-                  class="block truncate font-medium hover:text-brand"
-                >
-                  {{ task.request_summary }}
-                </RouterLink>
-              </TableCell>
-              <TableCell><StatusBadge :task="task" size="sm" /></TableCell>
-              <TableCell class="font-mono text-xs whitespace-nowrap text-muted-foreground">
-                {{ task.last_action ?? '—' }}
-              </TableCell>
-              <TableCell class="whitespace-nowrap text-muted-foreground">
-                {{ task.critic_verdict ? CRITIC_VERDICT[task.critic_verdict].label : '—' }}
-              </TableCell>
-              <TableCell class="whitespace-nowrap text-muted-foreground tabular-nums">
+      <Card pad="flush" v-if="history.length || !active.length">
+        <CardHeader title-id="history">{{ t('research.history') }}</CardHeader>
+        <TransitionGroup tag="ul" name="list">
+          <li
+            v-for="task in history"
+            :key="task.thread_id"
+            class="border-t border-hairline transition-colors duration-150 hover:bg-surface"
+          >
+            <RouterLink
+              :to="{ name: 'task', params: { threadId: task.thread_id } }"
+              class="group grid grid-cols-[auto_minmax(0,1fr)_1rem] items-center gap-x-3 gap-y-1.5 px-4 py-3 lg:grid-cols-[minmax(0,1fr)_11rem_13rem_7.5rem_1.5rem]"
+            >
+              <span class="truncate font-medium max-lg:col-span-2">
+                {{ task.request_summary }}
+              </span>
+              <StatusBadge
+                :tone="task.state.tone"
+                :pulse="task.state.pulse"
+                class="max-lg:row-start-2"
+              >
+                {{ task.state.label }}
+              </StatusBadge>
+              <!-- What the study returned out of sample, beside holding its symbol. -->
+              <span class="flex items-baseline gap-2.5 figures text-small max-lg:row-start-2">
+                <template v-if="task.test_return != null && task.hold_return != null">
+                  <strong class="font-semibold" :class="signTone(task.test_return)">
+                    {{ formatPercent(task.test_return, { signed: true }) }}
+                  </strong>
+                  <span class="text-faint">
+                    {{ task.symbol }} {{ formatPercent(task.hold_return, { signed: true }) }}
+                  </span>
+                </template>
+              </span>
+              <span
+                class="figures text-small text-muted-foreground max-lg:col-start-1 max-lg:row-start-3"
+              >
                 {{ formatUpdated(task.updated_at) }}
-              </TableCell>
-              <TableCell class="text-right whitespace-nowrap">
-                <RouterLink
-                  v-if="task.report_exists"
-                  :to="{ name: 'report', params: { threadId: task.thread_id } }"
-                  class="inline-flex items-center gap-1 font-medium hover:text-brand"
-                >
-                  Report <ArrowRight class="size-3" />
-                </RouterLink>
-              </TableCell>
-            </TableRow>
-            <TableEmpty v-if="tasks.isPending.value" :colspan="6">Loading tasks…</TableEmpty>
-            <TableEmpty v-else-if="!rows.length" :colspan="6">
-              No research yet. Start with one of the examples above.
-            </TableEmpty>
-          </TableBody>
-        </Table>
-      </div>
-      <div class="flex items-center justify-end gap-2">
-        <span class="mr-1 text-[13px] text-faint">Page {{ page }}</span>
+              </span>
+              <ChevronRight
+                class="size-4 text-faint transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-foreground max-lg:col-start-3 max-lg:row-span-3 max-lg:row-start-1"
+              />
+            </RouterLink>
+          </li>
+        </TransitionGroup>
+        <ul v-if="!history.length && tasks.isPending.value" aria-hidden="true">
+          <li
+            v-for="row in 3"
+            :key="row"
+            class="grid grid-cols-[auto_minmax(0,1fr)_1rem] items-center gap-x-3 gap-y-1.5 border-t border-hairline px-4 py-3 lg:grid-cols-[minmax(0,1fr)_11rem_13rem_7.5rem_1.5rem]"
+          >
+            <Skeleton class="h-4 w-3/5 max-lg:col-span-2" />
+            <Skeleton class="h-3.5 w-16 max-lg:row-start-2" />
+            <Skeleton class="h-3.5 w-28 max-lg:row-start-2" />
+            <Skeleton class="h-3.5 w-20 max-lg:col-start-1 max-lg:row-start-3" />
+          </li>
+        </ul>
+        <EmptyState v-else-if="!history.length" class="border-t border-hairline">
+          {{ t('research.empty') }}
+        </EmptyState>
+      </Card>
+      <div v-if="paged" class="flex justify-end gap-1">
         <Button
           variant="outline"
-          size="sm"
+          size="icon-sm"
+          :aria-label="t('common.previous')"
           :disabled="offset === 0 || tasks.isLoading.value"
           @click="offset -= PAGE_SIZE"
         >
-          Previous
+          <ChevronLeft />
         </Button>
         <Button
           variant="outline"
-          size="sm"
+          size="icon-sm"
+          :aria-label="t('common.next')"
           :disabled="rows.length < PAGE_SIZE || tasks.isLoading.value"
           @click="offset += PAGE_SIZE"
         >
-          Next
+          <ChevronRight />
         </Button>
       </div>
     </section>
-  </main>
+  </PageFrame>
 </template>

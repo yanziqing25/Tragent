@@ -1,6 +1,7 @@
 """LangChain Tools that run deterministic research operations against the durable workspace."""
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, Self
 
 from langchain.tools import ToolRuntime
@@ -11,42 +12,26 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    StrictFloat,
-    StrictInt,
     StringConstraints,
+    ValidationError,
     model_validator,
 )
 
-from tragent.quant import SegmentName, StrategyName
-from tragent.quant.models import INTRADAY_RSI_STRATEGIES
-from tragent.research.agent import runtime
-from tragent.research.agent.critic import submit_critic_review
-from tragent.research.agent.events import AgentEvent, emit_agent_event, workspace_status
-from tragent.research.agent.finalization import finish_failed
+from tragent.quant.models import INTRADAY_RSI_STRATEGIES, RuleConfig, StrategyName
+from tragent.research.agent import critic, draft, strategy_study
+from tragent.research.agent.events import AgentEvent, activity_item, task_progress
 from tragent.research.agent.models import (
+    MAX_CRITIC_AGENT_STEPS,
+    MAX_CRITIC_TOOL_CALLS,
     CriticVerdict,
     Fingerprint,
+    LockVerdict,
     LongText,
-    Note,
     ResearchOutcome,
-    RevisionText,
     ToolObservation,
 )
-from tragent.research.agent.retrieval import ContextSource
-from tragent.research.agent.workspace import ResearchWorkspace, record_tool_call
+from tragent.research.agent.workspace import ResearchWorkspace, ToolCallRecord
 
-type AgentKind = Literal["research", "critic"]
-type Operation = Callable[..., ToolObservation]
-
-type StrategyParameter = StrictInt | Annotated[StrictFloat, Field(allow_inf_nan=False)]
-type StrategyParameters = Annotated[
-    dict[
-        Annotated[str, StringConstraints(min_length=1, max_length=64)],
-        StrategyParameter,
-    ],
-    Field(max_length=3),
-]
-type ReviewSegmentName = Literal["in_sample", "out_of_sample"]
 type ContextQuery = Annotated[str, StringConstraints(min_length=2, max_length=300)]
 
 
@@ -63,331 +48,193 @@ class NoArgs(_ToolArgs):
     """Input for Tools whose scope comes entirely from the confirmed goal."""
 
 
-class RunBacktestArgs(_ToolArgs):
-    """Phase-sensitive input for training or irreversible final evaluation."""
+class RunTrainingBacktestArgs(_ToolArgs):
+    """One strategy to evaluate on the training bars."""
 
-    stage: Literal["training", "final"]
-    strategy_name: StrategyName | None = None
-    parameters: StrategyParameters | None = None
-    selected_fingerprint: Fingerprint | None = None
+    strategy_name: StrategyName
+    rule: RuleConfig | None = None
+    hypothesis: LongText | None = None
 
     @model_validator(mode="after")
-    def validate_stage_fields(self) -> Self:
-        if self.stage == "training":
-            if self.strategy_name is None or self.parameters is None:
-                raise ValueError("training requires strategy_name and parameters")
-            if self.strategy_name in INTRADAY_RSI_STRATEGIES:
-                if self.parameters:
-                    raise ValueError("fixed intraday policies require parameters={}")
-            elif not self.parameters:
-                raise ValueError("tunable strategies require non-empty parameters")
-            if self.selected_fingerprint is not None:
-                raise ValueError("training must not include selected_fingerprint")
-        else:
-            if self.strategy_name is not None or self.parameters is not None:
-                raise ValueError("final must not include strategy_name or parameters")
-            if self.selected_fingerprint is None:
-                raise ValueError("final requires selected_fingerprint")
+    def a_rule_states_its_hypothesis(self) -> Self:
+        fixed = self.strategy_name in INTRADAY_RSI_STRATEGIES
+        if fixed and (self.rule is not None or self.hypothesis is not None):
+            raise ValueError("fixed intraday policies take no rule or hypothesis")
+        if not fixed and (self.rule is None or self.hypothesis is None):
+            raise ValueError("a rule needs its rule and hypothesis")
         return self
 
 
-class EvaluationArgs(_ToolArgs):
-    """Reference one previously evaluated candidate and an allowed segment."""
+class ProposeCandidateArgs(_ToolArgs):
+    """The trained candidate proposed for the round's test, and why."""
 
-    fingerprint: Fingerprint
-    segment: SegmentName
-
-
-class SubmitResearchDraftArgs(_ToolArgs):
-    """Submit one frozen Research conclusion for independent review."""
-
-    outcome: ResearchOutcome
     selected_fingerprint: Fingerprint
-    conclusion: LongText
-    limitations: tuple[Note, ...] = Field(default=(), max_length=10)
-    market_context_summary: LongText | None = None
+    rationale: Annotated[
+        LongText,
+        Field(description="Why the training evidence favors it, and what the study tried."),
+    ]
 
 
-class CriticEvidenceArgs(_ToolArgs):
-    """Select a user-facing evidence segment; the fingerprint is injected."""
+class StudyExpressionArgs(_ToolArgs):
+    """A number or a condition to describe on the training bars."""
 
-    segment: ReviewSegmentName
+    expression: dict[str, Any] | str = Field(
+        description='A field name, or {"op": ..., "args": [...], "window": n}.'
+    )
+    forward_bars: Annotated[int, Field(ge=1, le=60)] = Field(
+        default=5,
+        description="For a condition, the bars from its start over which to measure the return.",
+    )
+
+
+class AnalyzeDrawdownArgs(_ToolArgs):
+    """The result whose deepest fall to look into."""
+
+    result: Fingerprint | Literal["walk_forward"] = Field(
+        description="A candidate's fingerprint, for its training result, or walk_forward."
+    )
 
 
 class SearchMarketContextArgs(_ToolArgs):
-    """One query per external source after candidate lock; a revision names what was off-target."""
+    """One query for each kind of source."""
 
-    queries: dict[ContextSource, ContextQuery] = Field(min_length=1)
-    revision_reason: Note | None = None
+    official: ContextQuery = Field(description="For the company's SEC filings.")
+    news: ContextQuery = Field(description="For news and analysts' reports.")
+    community: ContextQuery = Field(description="For investors' posts.")
+
+
+class SubmitResearchDraftArgs(_ToolArgs):
+    """Submit one frozen Research conclusion and its market-context assessment for review."""
+
+    outcome: ResearchOutcome
+    conclusion: LongText = Field(
+        description="The answer to the goal and the figures that decide it, in at most 200 words."
+    )
+    limitations: tuple[LongText, ...] = ()
+    market_context_summary: LongText = Field(
+        description="What the external evidence says and which sources had none, citing each "
+        "item used by its id in square brackets."
+    )
 
 
 class SubmitCriticReviewArgs(_ToolArgs):
-    """Submit one bounded Critic verdict."""
+    """Submit one Critic verdict."""
 
     verdict: CriticVerdict
-    summary: LongText
-    issues: tuple[Note, ...] = Field(default=(), max_length=8)
+    summary: LongText = Field(description="The main reason, in one or two sentences.")
+    issues: tuple[LongText, ...] = Field(
+        default=(), description="Each distinct problem, in one or two sentences."
+    )
     required_revision: (
-        Annotated[
-            RevisionText, Field(description="Required for revise; omit for accept or reject.")
-        ]
-        | None
+        Annotated[LongText, Field(description="The changes a revise verdict asks for.")] | None
     ) = None
 
     @model_validator(mode="after")
-    def validate_revision_fields(self) -> Self:
+    def the_changes_fit_the_verdict(self) -> Self:
         if self.verdict == "revise" and self.required_revision is None:
             raise ValueError("revise requires required_revision")
-        if self.verdict != "revise" and self.required_revision is not None:
-            raise ValueError("only revise accepts required_revision")
+        if self.verdict == "accept" and self.required_revision is not None:
+            raise ValueError("accept leaves nothing to revise")
         return self
 
 
-def build_research_tools() -> tuple[StructuredTool, ...]:
-    """Bind the Research Agent's deterministic and context Tools."""
+class SubmitLockReviewArgs(SubmitCriticReviewArgs):
+    """Lock the proposed candidate, or ask for the research that would settle what is missing."""
 
-    return (
-        _make_tool(
-            "research",
-            name="get_market_data",
-            description="Load the confirmed asset and benchmark data into the workspace.",
-            args_schema=NoArgs,
-            operation=runtime.get_market_data,
-        ),
-        _make_tool(
-            "research",
-            name="calculate_asset_statistics",
-            description="Calculate deterministic sample-in statistics for the confirmed asset.",
-            args_schema=NoArgs,
-            operation=runtime.calculate_asset_statistics,
-        ),
-        _make_tool(
-            "research",
-            name="run_backtest",
-            description=(
-                "For training, supply stage, strategy_name, and parameters. "
-                "For final, supply only stage and a selected_fingerprint from tested_candidates; "
-                "this irreversibly locks the candidate and evaluates sample-out data. "
-                "Use the same fingerprint when submitting, including for no_strategy. "
-                "Training parameters: moving_average requires short_window < long_window; "
-                "rsi requires rsi_window and 0 < entry_threshold < exit_threshold < 100; "
-                "macd requires fast_period < slow_period and signal_period. "
-                "1m-only intraday_rsi, rsi_price_exit and rsi_vwap_exit are fixed policies "
-                "with parameters={}."
-            ),
-            args_schema=RunBacktestArgs,
-            operation=runtime.run_backtest,
-        ),
-        _make_tool(
-            "research",
-            name="analyze_drawdown",
-            description="Read deterministic drawdown details for an allowed evaluated segment.",
-            args_schema=EvaluationArgs,
-            operation=runtime.analyze_drawdown,
-        ),
-        _make_tool(
-            "research",
-            name="compare_with_benchmark",
-            description=(
-                "Compare a strategy with asset and configured benchmark buy-and-hold "
-                "for one segment."
-            ),
-            args_schema=EvaluationArgs,
-            operation=runtime.compare_with_benchmark,
-        ),
-        _make_tool(
-            "research",
-            name="search_market_context",
-            description=(
-                "After final evaluation, search external context with one query per source: sec "
-                "by business and risk topics, yahoo_finance by company events, stocktwits by the "
-                'company name or cashtag, and reddit by the quoted company name, such as "Unity '
-                'Software", since unquoted words match posts about anything; strategy terms such '
-                "as RSI match none of them. The first search queries every source. If a source's "
-                "results are not about the company, search only that source once more with a "
-                "revised query and a revision_reason; report sources still without relevant "
-                "evidence as gaps."
-            ),
-            args_schema=SearchMarketContextArgs,
-            operation=runtime.search_market_context,
-        ),
-        _make_tool(
-            "research",
-            name="submit_research_draft",
-            description="Submit the frozen selected or no-strategy draft for Critic review.",
-            args_schema=SubmitResearchDraftArgs,
-            operation=runtime.submit_research_draft,
-        ),
-    )
+    verdict: LockVerdict
 
 
-def build_critic_tools(workspace: ResearchWorkspace) -> tuple[StructuredTool, ...]:
-    """Bind read-only quantitative and retrieved-context Tools to the review."""
+def offered_tools(workspace: ResearchWorkspace) -> tuple[str, ...]:
+    """The names of the Tools the active Agent may call at this step."""
 
-    comparison_description = (
-        "Compare the frozen candidate with the current symbol's Session Buy and Hold."
-        if workspace.goal.bar_interval == "1m"
-        else "Compare the frozen candidate with asset and configured benchmark buy-and-hold."
-    )
-    return (
-        _make_tool(
-            "critic",
-            name="inspect_selected_drawdown",
-            description="Inspect the frozen candidate's deterministic drawdown interval.",
-            args_schema=CriticEvidenceArgs,
-            operation=_locked_evidence("inspect_selected_drawdown", runtime.analyze_drawdown),
-        ),
-        _make_tool(
-            "critic",
-            name="compare_selected_with_benchmark",
-            description=comparison_description,
-            args_schema=CriticEvidenceArgs,
-            operation=_locked_evidence(
-                "compare_selected_with_benchmark", runtime.compare_with_benchmark
-            ),
-        ),
-        _make_tool(
-            "critic",
-            name="inspect_retrieved_context",
-            description="Inspect only the frozen external evidence cited by the Research draft.",
-            args_schema=NoArgs,
-            operation=runtime.inspect_retrieved_context,
-        ),
-        _make_tool(
-            "critic",
-            name="submit_critic_review",
-            description="Submit the independent accept, revise, or reject verdict.",
-            args_schema=SubmitCriticReviewArgs,
-            operation=lambda workspace, **arguments: submit_critic_review(
-                workspace, workspace.critic_rounds[-1], **arguments
-            ),
-        ),
-    )
-
-
-def build_research_revision_tools() -> tuple[StructuredTool, ...]:
-    """Expose only frozen evidence and resubmission during one Critic revision."""
-
-    return (
-        _make_tool(
-            "research",
-            name="analyze_drawdown",
-            description="Inspect the frozen candidate's deterministic drawdown interval.",
-            args_schema=CriticEvidenceArgs,
-            operation=_locked_evidence("analyze_drawdown", runtime.analyze_drawdown),
-        ),
-        _make_tool(
-            "research",
-            name="compare_with_benchmark",
-            description=(
-                "Compare the frozen candidate with asset and configured benchmark buy-and-hold."
-            ),
-            args_schema=CriticEvidenceArgs,
-            operation=_locked_evidence("compare_with_benchmark", runtime.compare_with_benchmark),
-        ),
-        _make_tool(
-            "research",
-            name="inspect_retrieved_context",
-            description="Inspect only the frozen external evidence cited by the Research draft.",
-            args_schema=NoArgs,
-            operation=runtime.inspect_retrieved_context,
-        ),
-        _make_tool(
-            "research",
-            name="submit_research_draft",
-            description="Submit the revised frozen conclusion for round-two Critic review.",
-            args_schema=SubmitResearchDraftArgs,
-            operation=runtime.submit_research_draft,
-        ),
-    )
-
-
-def _locked_evidence(tool_name: str, operation: Operation) -> Operation:
-    """Answer a review question about the frozen candidate only."""
-
-    def inspect(workspace: ResearchWorkspace, *, segment: ReviewSegmentName) -> ToolObservation:
-        fingerprint = workspace.locked_fingerprint
-        if fingerprint is None:
-            return ToolObservation(
-                tool_name=tool_name,
-                status="rejected",
-                summary="Review evidence requires the frozen fingerprint.",
-            )
-        observation = operation(
-            workspace,
-            fingerprint=fingerprint,
-            segment="training" if segment == "in_sample" else "test",
+    training = workspace.phase == "researching"
+    if workspace.active_agent == "critic":
+        review = workspace.active_review
+        submit = "submit_lock_review" if training else "submit_critic_review"
+        # The last call its budget allows is the verdict.
+        last = (
+            review.tool_calls >= MAX_CRITIC_TOOL_CALLS - 1
+            or review.agent_steps >= MAX_CRITIC_AGENT_STEPS
         )
-        return observation.model_copy(update={"tool_name": tool_name})
-
-    return inspect
+        return (submit,) if last else ("analyze_drawdown", submit)
+    if training:
+        if not workspace.test_windows:
+            return ("get_market_data",)
+        # A round's training bars never change, so neither do the asset's statistics over them.
+        described = any(
+            call.observation.identifiers["round"] == str(workspace.round)
+            for call in workspace.completed_calls("calculate_asset_statistics")
+        )
+        # A round that spent its share of the training budget has only its lock left.
+        spent = len(workspace.candidates) >= workspace.training_backtests_allowed
+        return (
+            *(() if described else ("calculate_asset_statistics",)),
+            "study_expression",
+            *(() if spent else ("run_training_backtest",)),
+            "analyze_drawdown",
+            "propose_candidate",
+        )
+    if workspace.critic_rounds:
+        # A revision rests on the frozen evidence.
+        return ("analyze_drawdown", "submit_research_draft")
+    return (
+        "analyze_drawdown",
+        *(("search_market_context",) if len(workspace.context_searches) < 2 else ()),
+        *(("submit_research_draft",) if workspace.context_searches else ()),
+    )
 
 
 def _make_tool(
-    kind: AgentKind,
     *,
     name: str,
     description: str,
     args_schema: type[BaseModel],
-    operation: Operation,
+    operation: Callable[..., ToolObservation],
 ) -> StructuredTool:
     """Create one Tool that counts, journals, and checkpoints its own Action."""
 
-    def invalid_arguments(_: object) -> str:
-        return ToolObservation(
-            tool_name=name,
-            status="rejected",
-            summary="Arguments did not match the declared Tool schema.",
-        ).to_compact_json()
+    def invalid_arguments(error: ValidationError) -> str:
+        problems = "; ".join(
+            f"{'.'.join(map(str, item['loc']))}: {item['msg']}" for item in error.errors()
+        )
+        return ToolObservation.rejected(
+            f"Arguments did not match the declared Tool schema: {problems}"
+        ).model_dump_json()
 
     def invoke_operation(tool_runtime: ToolRuntime, **arguments: Any) -> Command:
         workspace = ResearchWorkspace.model_validate(tool_runtime.state["workspace"]).bind(
             tool_runtime.context
         )
-        if kind == "research":
-            workspace.tool_calls += 1
-            journal, step = workspace.journal, workspace.agent_steps
-        else:
-            review_round = workspace.critic_rounds[-1]
-            review_round.tool_calls += 1
-            journal, step = review_round.journal, review_round.agent_steps
-        source = "research_agent" if kind == "research" else "critic_agent"
-        emit_agent_event(
-            tool_runtime.stream_writer,
-            AgentEvent(
-                source=source,
-                kind="tool",
-                message=f"{kind.title()} Agent · Running {name}...",
+        # The operation may hand the turn to the other Agent.
+        agent, turns = workspace.active_agent, workspace.active_turns
+        turns.tool_calls += 1
+
+        def publish(**fields: object) -> None:
+            event = AgentEvent(
+                source=f"{agent}_agent",
                 tool_name=name,
-                agent_status=workspace_status(workspace),
-            ),
-        )
+                progress=task_progress(workspace),
+                **fields,
+            )
+            tool_runtime.stream_writer(event.model_dump(mode="json"))
+
+        publish()
         observation = operation(workspace, **arguments)
-        record_tool_call(
-            journal,
-            step=step,
+        record = ToolCallRecord(
+            at=datetime.now(UTC),
+            step=turns.agent_steps,
             tool_name=name,
             arguments=arguments,
             observation=observation,
         )
-        emit_agent_event(
-            tool_runtime.stream_writer,
-            AgentEvent(
-                source=source,
-                kind="observation",
-                message=_observation_message(kind, name),
-                tool_name=name,
-                agent_status=workspace_status(workspace),
-            ),
-        )
-        if workspace.fatal_reason is not None and workspace.result is None:
-            finish_failed(workspace, workspace.fatal_reason)
+        turns.journal.append(record)
+        publish(activity=activity_item(workspace, record, agent))
         return Command(
             update={
                 "workspace": workspace.model_dump(mode="json"),
                 "messages": [
                     ToolMessage(
-                        observation.to_compact_json(), tool_call_id=tool_runtime.tool_call_id
+                        observation.model_dump_json(), tool_call_id=tool_runtime.tool_call_id
                     )
                 ],
             }
@@ -403,22 +250,82 @@ def _make_tool(
     )
 
 
-def _observation_message(kind: AgentKind, tool_name: str) -> str:
-    if tool_name == "submit_research_draft":
-        return "Research Agent · Submitted the frozen research draft."
-    if tool_name == "submit_critic_review":
-        return "Critic Agent · Submitted the review verdict."
-    return f"{kind.title()} Agent · Observed {tool_name}."
-
-
-__all__ = [
-    "CriticEvidenceArgs",
-    "EvaluationArgs",
-    "NoArgs",
-    "RunBacktestArgs",
-    "SubmitCriticReviewArgs",
-    "SubmitResearchDraftArgs",
-    "build_critic_tools",
-    "build_research_revision_tools",
-    "build_research_tools",
-]
+# Every Tool of both Agents; each step offers those ``offered_tools`` names.
+TOOLS = (
+    _make_tool(
+        name="get_market_data",
+        description="Load the confirmed asset and benchmark data into the workspace.",
+        args_schema=NoArgs,
+        operation=strategy_study.get_market_data,
+    ),
+    _make_tool(
+        name="calculate_asset_statistics",
+        description="Describe holding the asset over the current training bars.",
+        args_schema=NoArgs,
+        operation=strategy_study.calculate_asset_statistics,
+    ),
+    _make_tool(
+        name="study_expression",
+        description=(
+            "Describe a number or a condition on the training bars: a number's distribution, or "
+            "how often a condition starts and the return after it starts."
+        ),
+        args_schema=StudyExpressionArgs,
+        operation=strategy_study.study_expression,
+    ),
+    _make_tool(
+        name="run_training_backtest",
+        description=(
+            "Backtest one strategy on the training bars: a rule with the hypothesis it tests, or "
+            "a fixed policy, which takes neither."
+        ),
+        args_schema=RunTrainingBacktestArgs,
+        operation=strategy_study.run_training_backtest,
+    ),
+    _make_tool(
+        name="propose_candidate",
+        description=(
+            "Propose one candidate from tested_candidates for the Critic's review before the "
+            "round's test."
+        ),
+        args_schema=ProposeCandidateArgs,
+        operation=strategy_study.propose_candidate,
+    ),
+    _make_tool(
+        name="analyze_drawdown",
+        description=(
+            "Date the deepest fall of a candidate's training result or of the walk-forward, and "
+            "count the bars until it recovered."
+        ),
+        args_schema=AnalyzeDrawdownArgs,
+        operation=strategy_study.analyze_drawdown,
+    ),
+    _make_tool(
+        name="search_market_context",
+        description=(
+            "Search what filings, news and community posts say about the company. Each source ranks "
+            "its own items on the symbol by the query for its kind. A second search may ask what "
+            "the first left open."
+        ),
+        args_schema=SearchMarketContextArgs,
+        operation=draft.search_market_context,
+    ),
+    _make_tool(
+        name="submit_research_draft",
+        description="Submit the study's draft, or its revision, for the Critic's review.",
+        args_schema=SubmitResearchDraftArgs,
+        operation=draft.submit_research_draft,
+    ),
+    _make_tool(
+        name="submit_lock_review",
+        description="Submit the verdict on the proposed candidate.",
+        args_schema=SubmitLockReviewArgs,
+        operation=critic.submit_lock_review,
+    ),
+    _make_tool(
+        name="submit_critic_review",
+        description="Submit the verdict on the draft.",
+        args_schema=SubmitCriticReviewArgs,
+        operation=critic.submit_critic_review,
+    ),
+)

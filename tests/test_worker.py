@@ -1,53 +1,62 @@
-"""Celery broker configuration and the worker's shared run resources."""
+"""The worker's shared run resources."""
 
 from __future__ import annotations
 
-import time
-from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from datetime import date, datetime
+from types import SimpleNamespace
 
 import pytest
 from conftest import make_test_settings
-from pydantic import SecretStr
 
 from tragent import worker
-from tragent.worker import broker_url
+from tragent.config import Settings
+from tragent.quant.sessions import EASTERN
 
 
-def test_broker_url_is_built_from_the_redis_settings() -> None:
-    assert broker_url(make_test_settings()) == "redis://localhost:6379/0"
-    assert (
-        broker_url(make_test_settings(redis_password=SecretStr("p@ss/word"), redis_database=2))
-        == "redis://:p%40ss%2Fword@localhost:6379/2"
-    )
-
-
-def test_runs_starting_together_open_the_worker_resources_once(
+def test_the_worker_opens_its_shared_resources_once_as_it_starts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     opened: list[object] = []
 
-    class SlowPool:
-        def open(self, **_kwargs: object) -> None:
-            time.sleep(0.05)
+    class Pool:
+        def open(self, **kwargs: object) -> None:
+            opened.append(kwargs)
 
-    def build_pool(_settings: object) -> SlowPool:
-        opened.append(SlowPool())
-        return opened[-1]
-
+    pool, redis, producer = Pool(), object(), object()
     monkeypatch.setattr(worker, "load_settings", make_test_settings)
-    monkeypatch.setattr(worker, "build_connection_pool", build_pool)
-    monkeypatch.setattr(worker.redis_client, "connect", lambda _settings: object())
-    worker._open_resources.cache_clear()
-    barrier = Barrier(8)
+    monkeypatch.setattr(worker, "build_connection_pool", lambda _settings: pool)
+    monkeypatch.setattr(worker.redis_client, "connect", lambda _settings: redis)
+    monkeypatch.setattr(worker.messaging, "producer", lambda _settings: producer)
 
-    def start_run(_index: int) -> object:
-        barrier.wait()
-        return worker._resources()
+    worker._open_resources(sender=None)
 
-    with ThreadPoolExecutor(8) as executor:
-        resources = set(map(id, executor.map(start_run, range(8))))
+    assert opened == [{"wait": True}]
+    resources = worker._resources
+    assert (resources.pool, resources.redis, resources.producer) == (pool, redis, producer)
 
-    worker._open_resources.cache_clear()
-    assert len(opened) == 1
-    assert len(resources) == 1
+
+def test_the_postgres_pool_holds_two_connections_for_each_running_task() -> None:
+    pool = Settings.model_fields["postgres_pool_max_size"].default
+    assert pool == 2 * worker.celery_app.conf.worker_concurrency
+
+
+def test_a_late_futu_run_trades_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran = []
+    monkeypatch.setattr(worker, "_resources", SimpleNamespace(pool=None, producer=None))
+    monkeypatch.setattr(worker.deployment_runs, "run_all", lambda *args: ran.append(args[3:]))
+    session = date(2026, 12, 22)
+    # Beat sends each broker's run at its own time; a queue may deliver it later.
+    for broker, hour, minute in (("futu", 9, 30), ("futu", 9, 31), ("ibkr", 8, 0), ("ibkr", 8, 5)):
+        now = datetime(2026, 12, 22, hour, minute, 40, tzinfo=EASTERN)
+        monkeypatch.setattr(worker, "datetime", SimpleNamespace(now=lambda _zone, now=now: now))
+        worker.run_deployments_task(broker)
+    assert ran == [(session, "futu"), (session, "ibkr"), (session, "ibkr")]
+
+
+def test_each_broker_has_its_own_run_each_morning() -> None:
+    schedule = worker.celery_app.conf.beat_schedule
+    assert {
+        entry["args"]: (entry["schedule"].hour, entry["schedule"].minute)
+        for entry in schedule.values()
+        if entry["task"] == "tragent.run_deployments"
+    } == {("ibkr",): ({8}, {0}), ("futu",): ({9}, {30})}

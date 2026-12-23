@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Annotated, Literal, Self
 
-from fastapi import APIRouter, HTTPException, Query, Response, status
+from fastapi import APIRouter, Query, Response, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import UUID4, BaseModel, ConfigDict, Field, model_validator
@@ -17,20 +17,17 @@ from tragent.api.dependencies import (
     RedisDependency,
     SettingsDependency,
 )
+from tragent.notices import Refused
 from tragent.research import task_runs
 from tragent.research.agent.models import ClarificationAnswer
 from tragent.research.reporting import ResearchReportView
 from tragent.research.service import (
-    ReportNotFoundError,
-    ResearchApplicationError,
     ResearchTaskSummary,
     ResearchTaskView,
-    TaskBusyError,
-    TaskLimitError,
-    TaskNotFoundError,
     get_research_report_view,
     get_research_status,
     list_research_tasks,
+    list_unfinished_research_tasks,
     resume_research,
     start_research,
 )
@@ -74,13 +71,20 @@ class ResumeResearchRequest(BaseModel):
 def list_tasks(
     user_id: CurrentUserDependency,
     pool: DatabasePoolDependency,
+    redis: RedisDependency,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> tuple[ResearchTaskSummary, ...]:
-    try:
-        return list_research_tasks(user_id=user_id, pool=pool, limit=limit, offset=offset)
-    except ResearchApplicationError as exc:
-        raise _http_error(exc) from None
+    return list_research_tasks(user_id=user_id, pool=pool, redis=redis, limit=limit, offset=offset)
+
+
+@router.get("/unfinished")
+def list_unfinished_tasks(
+    user_id: CurrentUserDependency,
+    pool: DatabasePoolDependency,
+    redis: RedisDependency,
+) -> tuple[ResearchTaskSummary, ...]:
+    return list_unfinished_research_tasks(user_id=user_id, pool=pool, redis=redis)
 
 
 @router.post("", status_code=status.HTTP_202_ACCEPTED)
@@ -91,30 +95,27 @@ def start_task(
     pool: DatabasePoolDependency,
     redis: RedisDependency,
 ) -> ResearchTaskView:
-    try:
-        return start_research(
-            body.request,
-            user_id=user_id,
-            settings=settings,
-            pool=pool,
-            redis=redis,
-            enqueue=enqueue_research_run,
-        )
-    except ResearchApplicationError as exc:
-        raise _http_error(exc) from None
+    return start_research(
+        body.request,
+        user_id=user_id,
+        settings=settings,
+        pool=pool,
+        redis=redis,
+        enqueue=enqueue_research_run,
+    )
 
 
 @router.get("/{thread_id}")
 def get_task(
     thread_id: UUID4,
     user_id: CurrentUserDependency,
+    settings: SettingsDependency,
     pool: DatabasePoolDependency,
     redis: RedisDependency,
 ) -> ResearchTaskView:
-    try:
-        return get_research_status(str(thread_id), user_id=user_id, pool=pool, redis=redis)
-    except ResearchApplicationError as exc:
-        raise _http_error(exc) from None
+    return get_research_status(
+        str(thread_id), user_id=user_id, settings=settings, pool=pool, redis=redis
+    )
 
 
 @router.post("/{thread_id}/resume", status_code=status.HTTP_202_ACCEPTED)
@@ -126,25 +127,23 @@ def resume_task(
     pool: DatabasePoolDependency,
     redis: RedisDependency,
 ) -> ResearchTaskView:
-    try:
-        return resume_research(
-            str(thread_id),
-            user_id=user_id,
-            settings=settings,
-            pool=pool,
-            redis=redis,
-            enqueue=enqueue_research_run,
-            action=body.action,
-            answer=body.answer,
-        )
-    except ResearchApplicationError as exc:
-        raise _http_error(exc) from None
+    return resume_research(
+        str(thread_id),
+        user_id=user_id,
+        settings=settings,
+        pool=pool,
+        redis=redis,
+        enqueue=enqueue_research_run,
+        action=body.action,
+        answer=body.answer,
+    )
 
 
 @router.get("/{thread_id}/events", response_class=EventSourceResponse)
 async def task_events(
     thread_id: UUID4,
     user_id: CurrentUserDependency,
+    settings: SettingsDependency,
     pool: DatabasePoolDependency,
     redis: RedisDependency,
     async_redis: AsyncRedisDependency,
@@ -154,7 +153,9 @@ async def task_events(
     task_id = str(thread_id)
 
     def read_view() -> ResearchTaskView:
-        return get_research_status(task_id, user_id=user_id, pool=pool, redis=redis)
+        return get_research_status(
+            task_id, user_id=user_id, settings=settings, pool=pool, redis=redis
+        )
 
     async with async_redis.pubsub() as pubsub:
         # Confirm the subscription before reading the checkpoint, so no event between is lost.
@@ -162,8 +163,8 @@ async def task_events(
         await pubsub.get_message(timeout=_EVENT_WAIT_SECONDS)
         try:
             view = await run_in_threadpool(read_view)
-        except ResearchApplicationError as exc:
-            yield ServerSentEvent(event="error", data={"detail": str(exc)})
+        except Refused as refusal:
+            yield ServerSentEvent(event="error", data={"detail": refusal.detail})
             return
         yield ServerSentEvent(event="result", data=view)
         while view.run_state is not None:
@@ -181,28 +182,9 @@ async def task_events(
 def get_report(
     thread_id: UUID4,
     user_id: CurrentUserDependency,
+    settings: SettingsDependency,
     pool: DatabasePoolDependency,
     response: Response,
 ) -> ResearchReportView:
-    try:
-        report = get_research_report_view(str(thread_id), user_id=user_id, pool=pool)
-    except ResearchApplicationError as exc:
-        raise _http_error(exc) from None
     response.headers["Cache-Control"] = "no-store"
-    return report
-
-
-def _http_error(error: ResearchApplicationError) -> HTTPException:
-    detail = str(error)
-    if isinstance(error, (TaskNotFoundError, ReportNotFoundError)):
-        status_code = status.HTTP_404_NOT_FOUND
-    elif isinstance(error, TaskBusyError):
-        status_code = status.HTTP_409_CONFLICT
-    elif isinstance(error, TaskLimitError):
-        status_code = status.HTTP_429_TOO_MANY_REQUESTS
-    else:
-        status_code = status.HTTP_400_BAD_REQUEST
-    return HTTPException(status_code=status_code, detail=detail)
-
-
-__all__ = ["router"]
+    return get_research_report_view(str(thread_id), user_id=user_id, settings=settings, pool=pool)

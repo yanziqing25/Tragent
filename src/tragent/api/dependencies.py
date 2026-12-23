@@ -36,12 +36,3 @@ DatabasePoolDependency = Annotated[DatabasePool, Depends(get_database_pool)]
 RedisDependency = Annotated[Redis, Depends(get_redis)]
 AsyncRedisDependency = Annotated[AsyncRedis, Depends(get_async_redis)]
 KafkaProducerDependency = Annotated[Producer, Depends(get_kafka_producer)]
-
-
-__all__ = [
-    "AsyncRedisDependency",
-    "DatabasePoolDependency",
-    "KafkaProducerDependency",
-    "RedisDependency",
-    "SettingsDependency",
-]

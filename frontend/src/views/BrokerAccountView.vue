@@ -1,242 +1,251 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { CircleAlert, LoaderCircle } from '@lucide/vue'
+import { computed, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { Clock } from '@lucide/vue'
 
+import { ApiError } from '@/api/client'
+import type { BrokerName } from '@/api/types'
+import PageFrame from '@/components/PageFrame.vue'
+import SegmentedControl from '@/components/SegmentedControl.vue'
+import AccountSummary from '@/components/trading/AccountSummary.vue'
+import IbkrLogin from '@/components/trading/IbkrLogin.vue'
+import LinkBroker from '@/components/trading/LinkBroker.vue'
 import OrderTicket from '@/components/trading/OrderTicket.vue'
 import OrdersTable from '@/components/trading/OrdersTable.vue'
+import PositionsTable from '@/components/trading/PositionsTable.vue'
+import SchwabActivity from '@/components/trading/SchwabActivity.vue'
 import TradeHistory from '@/components/trading/TradeHistory.vue'
-import { Alert, AlertDescription } from '@/components/ui/alert'
-import { Badge } from '@/components/ui/badge'
+import UnlinkDialog from '@/components/trading/UnlinkDialog.vue'
+import { Alert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableEmpty,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table'
+import { Card } from '@/components/ui/card'
+import { Skeleton } from '@/components/ui/skeleton'
+import { t } from '@/i18n'
+import { endsSoon } from '@/lib/authorization'
 import { errorMessage } from '@/lib/errors'
-import { formatMoney, formatNumber, formatUpdated } from '@/lib/formatters'
+import { formatUpdated } from '@/lib/formatters'
 import {
+  useAuthorize,
   useBrokerAccount,
-  useLinkAccount,
+  useReconnectAccount,
   useTradingFeed,
   useUnlinkAccount,
+  type AuthorizedBroker,
 } from '@/queries/trading'
 
-const account = useBrokerAccount()
-const link = useLinkAccount()
+const LOGIN_REFUSED = 'ibkr_credentials_rejected'
+
+// A broker's authorization sends the user back here with a state that names the broker.
+const returnedFrom = String(useRoute().query.state ?? '').split('.')[0]
+const choosing = ref(returnedFrom === 'futu' || returnedFrom === 'schwab')
+const broker = ref<BrokerName>(choosing.value ? (returnedFrom as BrokerName) : 'ibkr')
+const brokers = computed(() =>
+  (['ibkr', 'futu', 'schwab'] as const).map((value) => ({
+    value,
+    label: t(`brokers.names.${value}`),
+  })),
+)
+const account = useBrokerAccount(broker)
 const unlink = useUnlinkAccount()
+const reconnect = useReconnectAccount()
+const reauthorize = useAuthorize()
 useTradingFeed()
 const editing = ref(false)
-const username = ref('')
-const password = ref('')
+const confirmingUnlink = ref(false)
 
-const linked = computed(() => account.data.value ?? null)
-const showForm = computed(() => account.data.value === null || editing.value)
-const currency = computed(() => linked.value?.balances?.currency ?? 'USD')
-const balances = computed(() => {
-  const values = linked.value?.balances
-  return [
-    { label: 'Net liquidation', value: values?.net_liquidation },
-    { label: 'Cash', value: values?.cash },
-    { label: 'Buying power', value: values?.buying_power },
-    { label: 'Available funds', value: values?.available_funds },
-  ]
+watch(broker, () => {
+  editing.value = confirmingUnlink.value = choosing.value = false
+  unlink.reset()
+  reconnect.reset()
+  reauthorize.reset()
 })
 
-const edit = () => {
-  username.value = linked.value?.username ?? ''
-  password.value = ''
-  editing.value = true
+// Null for a broker with no account linked, and until the account loads.
+const linked = computed(() => account.data.value ?? null)
+const connection = computed(() => linked.value?.connection)
+const expired = computed(() => {
+  const error = connection.value?.error
+  return error?.code === `${broker.value}_authorize` ? error : null
+})
+const needsLink = computed(
+  () => choosing.value || account.data.value === null || expired.value !== null,
+)
+const reconnectError = computed(() =>
+  connection.value?.connected && !connection.value.error ? null : reconnect.error.value,
+)
+const loginRefused = computed(
+  () =>
+    connection.value?.error?.code === LOGIN_REFUSED ||
+    (reconnectError.value instanceof ApiError && reconnectError.value.code === LOGIN_REFUSED),
+)
+// Authorizing again before the authorization ends keeps deployments trading.
+const remind = computed(() => endsSoon(linked.value?.authorized_until) && !needsLink.value)
+const pageError = computed(
+  () =>
+    account.error.value ?? unlink.error.value ?? reconnectError.value ?? reauthorize.error.value,
+)
+const currency = computed(() => linked.value?.balances?.currency ?? 'USD')
+
+const saved = () => {
+  editing.value = false
+  reconnect.reset()
 }
 
-const submit = async () => {
-  if (!username.value.trim() || !password.value || link.isLoading.value) return
-  const saved = await link
-    .mutateAsync({ username: username.value.trim(), password: password.value })
-    .then(() => true)
-    .catch(() => false)
-  if (!saved) return
-  password.value = ''
-  editing.value = false
+const confirmUnlink = async () => {
+  try {
+    await unlink.mutateAsync(broker.value)
+    editing.value = false
+  } catch {
+    // The page shows why.
+  }
+  confirmingUnlink.value = false
 }
 </script>
 
 <template>
-  <main class="mx-auto flex max-w-(--container-app) flex-col gap-8 px-6 pt-10 pb-16">
-    <div class="flex animate-rise flex-wrap items-end justify-between gap-4">
-      <div class="flex flex-col gap-1">
-        <h1 class="text-[26px] font-semibold tracking-tight">Account</h1>
-        <p class="text-muted-foreground">
-          Your IBKR paper account. The platform keeps an IB Gateway logged in for you, and the page
-          updates as IBKR does.
-        </p>
-      </div>
-      <div v-if="linked && !editing" class="flex gap-2">
-        <Button variant="outline" @click="edit">Change login</Button>
-        <Button variant="danger" :disabled="unlink.isLoading.value" @click="unlink.mutate()">
-          Unlink
+  <PageFrame :title="t('account.title')">
+    <template #actions>
+      <SegmentedControl
+        v-model="broker"
+        class="max-sm:order-last max-sm:basis-full max-sm:[&>button]:flex-1"
+        :options="brokers"
+        :label="t('brokers.broker')"
+      />
+      <Button v-if="broker !== 'ibkr' && linked" variant="outline" @click="confirmingUnlink = true">
+        {{ t('account.unlink') }}
+      </Button>
+      <Button
+        v-if="broker === 'ibkr' && linked && !editing"
+        :variant="loginRefused ? 'default' : 'outline'"
+        :disabled="reconnect.isLoading.value"
+        @click="editing = true"
+      >
+        {{ t('account.changeLogin') }}
+      </Button>
+    </template>
+
+    <Alert v-if="pageError" variant="destructive">{{ errorMessage(pageError) }}</Alert>
+    <Alert v-if="remind" variant="warning" class="items-center py-2.5 pr-3">
+      <template #icon><Clock class="translate-y-0!" /></template>
+      {{
+        t('brokers.endsSoon', {
+          broker: t(`brokers.names.${broker}`),
+          time: formatUpdated(linked!.authorized_until!),
+        })
+      }}
+      <template #action>
+        <Button
+          variant="outline"
+          size="sm"
+          :loading="reauthorize.isLoading.value"
+          @click="reauthorize.mutate(broker as AuthorizedBroker)"
+        >
+          {{ t('brokers.reauthorize') }}
         </Button>
+      </template>
+    </Alert>
+
+    <LinkBroker
+      v-if="broker !== 'ibkr' && needsLink"
+      :key="broker"
+      :broker="broker"
+      :expired="expired"
+      @linked="choosing = false"
+    />
+    <IbkrLogin
+      v-if="broker === 'ibkr' && (account.data.value === null || editing)"
+      :linked-username="linked?.username ?? null"
+      @saved="saved"
+      @cancel="editing = false"
+      @unlink="confirmingUnlink = true"
+    />
+
+    <template v-if="linked && !editing && !needsLink">
+      <AccountSummary
+        :account="linked"
+        :currency="currency"
+        :reconnecting="reconnect.isLoading.value"
+        :refreshing="account.isLoading.value"
+        :login-refused="loginRefused"
+        class="animate-rise [animation-delay:60ms]"
+        @reconnect="reconnect.mutate()"
+        @refresh="account.refetch()"
+      />
+      <div
+        class="grid animate-rise grid-cols-[minmax(0,1fr)] items-start gap-6 [animation-delay:120ms]"
+        :class="broker !== 'schwab' && 'lg:grid-cols-[20rem_minmax(0,1fr)]'"
+      >
+        <OrderTicket
+          v-if="broker !== 'schwab'"
+          :key="linked.broker_account_id"
+          :account-id="linked.broker_account_id"
+          :broker="broker"
+        />
+        <PositionsTable :positions="linked.positions" :currency="currency" />
+      </div>
+      <SchwabActivity v-if="linked.activity" :activity="linked.activity" />
+      <template v-if="broker !== 'schwab'">
+        <OrdersTable
+          :key="`orders-${linked.broker_account_id}`"
+          :account="linked"
+          :currency="currency"
+          class="animate-rise [animation-delay:180ms]"
+        />
+        <TradeHistory
+          :key="`history-${linked.broker_account_id}`"
+          :account="linked"
+          :currency="currency"
+          class="animate-rise [animation-delay:240ms]"
+        />
+      </template>
+    </template>
+    <div
+      v-else-if="account.isPending.value"
+      aria-busy="true"
+      class="flex animate-fade flex-col gap-6"
+    >
+      <Card pad="hero" raised class="flex flex-col gap-6">
+        <div class="flex items-center gap-3">
+          <Skeleton class="h-6 w-23 rounded-full" />
+          <Skeleton class="h-3.5 w-24" />
+          <Skeleton class="h-3.5 w-35" />
+        </div>
+        <div class="flex flex-wrap items-end gap-x-10 gap-y-5">
+          <div class="flex flex-[999_1_420px] flex-col gap-2.5">
+            <Skeleton class="h-3.5 w-24" />
+            <Skeleton class="h-10 w-full max-w-75 rounded-lg sm:h-11" />
+            <Skeleton class="h-4.5 w-55" />
+          </div>
+          <div
+            class="flex flex-[1_1_260px] flex-col gap-3.5 lg:border-l lg:border-hairline lg:pl-7"
+          >
+            <div v-for="row in 3" :key="row" class="flex justify-between">
+              <Skeleton class="h-3.5 w-24" />
+              <Skeleton class="h-3.5 w-24" />
+            </div>
+          </div>
+        </div>
+        <Skeleton class="h-2 rounded-full" />
+      </Card>
+      <div
+        class="grid grid-cols-[minmax(0,1fr)] items-start gap-6 lg:grid-cols-[20rem_minmax(0,1fr)]"
+      >
+        <Card class="flex flex-col gap-4">
+          <Skeleton class="h-4.5 w-24" />
+          <Skeleton v-for="field in 4" :key="field" class="h-9 rounded-lg" />
+        </Card>
+        <PositionsTable currency="USD" />
       </div>
     </div>
 
-    <Alert v-if="account.error.value || unlink.error.value" variant="destructive">
-      <CircleAlert />
-      <AlertDescription>{{
-        errorMessage(account.error.value ?? unlink.error.value)
-      }}</AlertDescription>
-    </Alert>
-
-    <form
-      v-if="showForm"
-      class="flex max-w-110 animate-rise flex-col gap-4 rounded-xl border border-border p-5"
-      @submit.prevent="submit"
-    >
-      <div class="flex flex-col gap-1">
-        <h2 class="text-base font-semibold">
-          {{ linked ? 'Change the paper login' : 'Link an IBKR paper account' }}
-        </h2>
-        <p class="text-[13px] text-muted-foreground">
-          Use the paper trading username from IBKR Client Portal. The platform logs in to IBKR
-          before saving it, which takes about a minute; if two-factor approval is on, approve the
-          login in IBKR Mobile within two minutes.
-        </p>
-      </div>
-      <Alert v-if="link.error.value" variant="destructive">
-        <CircleAlert />
-        <AlertDescription>{{ errorMessage(link.error.value) }}</AlertDescription>
-      </Alert>
-      <label class="flex flex-col gap-1.5">
-        <span class="font-medium">Paper username</span>
-        <Input
-          v-model="username"
-          name="ibkr-username"
-          autocomplete="off"
-          required
-          :disabled="link.isLoading.value"
-        />
-      </label>
-      <label class="flex flex-col gap-1.5">
-        <span class="font-medium">Password</span>
-        <Input
-          v-model="password"
-          name="ibkr-password"
-          type="password"
-          autocomplete="new-password"
-          required
-          :disabled="link.isLoading.value"
-        />
-      </label>
-      <div class="flex justify-end gap-2">
-        <Button
-          v-if="linked"
-          type="button"
-          variant="ghost"
-          :disabled="link.isLoading.value"
-          @click="editing = false"
-        >
-          Cancel
-        </Button>
-        <Button type="submit" :disabled="link.isLoading.value">
-          <LoaderCircle v-if="link.isLoading.value" class="animate-spin" />
-          {{ link.isLoading.value ? 'Logging in to IBKR…' : 'Log in and save' }}
-        </Button>
-      </div>
-    </form>
-
-    <template v-if="linked && !editing">
-      <section class="flex animate-rise flex-col gap-4 [animation-delay:80ms]">
-        <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <Badge :variant="linked.connection.connected ? 'success' : 'warning'">
-            <span
-              aria-hidden="true"
-              class="size-1.5 rounded-full"
-              :class="linked.connection.connected ? 'bg-success' : 'bg-warning'"
-            />
-            {{ linked.connection.connected ? 'Connected' : 'Not connected' }}
-          </Badge>
-          <span class="font-medium">{{ linked.username }}</span>
-          <span v-if="linked.balances" class="font-mono text-[13px] text-muted-foreground">
-            {{ linked.balances.account_id }}
-          </span>
-          <span class="text-[13px] text-faint">
-            {{ linked.synced_at ? `Synced ${formatUpdated(linked.synced_at)}` : 'Not synced yet' }}
-          </span>
-        </div>
-        <p v-if="linked.connection.error" class="text-[13px] text-muted-foreground">
-          {{ linked.connection.error }}. A new Gateway takes a minute or two to log in.
-        </p>
-        <dl class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <div
-            v-for="balance in balances"
-            :key="balance.label"
-            class="flex flex-col gap-1 rounded-xl border border-border px-4 py-3.5"
-          >
-            <dt class="text-[13px] text-muted-foreground">{{ balance.label }}</dt>
-            <dd class="text-lg font-semibold tabular-nums">
-              {{ formatMoney(balance.value, currency) }}
-            </dd>
-          </div>
-        </dl>
-      </section>
-
-      <div
-        class="grid animate-rise items-start gap-6 [animation-delay:160ms] lg:grid-cols-[20rem_minmax(0,1fr)]"
-      >
-        <OrderTicket />
-        <section class="flex flex-col gap-3">
-          <h2 class="text-base font-semibold">Positions</h2>
-          <div class="overflow-x-auto rounded-xl border border-border">
-            <Table class="min-w-180">
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Symbol</TableHead>
-                  <TableHead class="text-right">Quantity</TableHead>
-                  <TableHead class="text-right">Average cost</TableHead>
-                  <TableHead class="text-right">Price</TableHead>
-                  <TableHead class="text-right">Market value</TableHead>
-                  <TableHead class="text-right">Unrealized P&amp;L</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                <TableRow v-for="position in linked.positions" :key="position.symbol">
-                  <TableCell class="font-medium">{{ position.symbol }}</TableCell>
-                  <TableCell class="text-right tabular-nums">
-                    {{ formatNumber(position.quantity, 0) }}
-                  </TableCell>
-                  <TableCell class="text-right tabular-nums">
-                    {{ formatMoney(position.average_cost, currency) }}
-                  </TableCell>
-                  <TableCell class="text-right tabular-nums">
-                    {{ formatMoney(position.market_price, currency) }}
-                  </TableCell>
-                  <TableCell class="text-right tabular-nums">
-                    {{ formatMoney(position.market_value, currency) }}
-                  </TableCell>
-                  <TableCell
-                    class="text-right tabular-nums"
-                    :class="
-                      (position.unrealized_pnl ?? 0) < 0 ? 'text-destructive' : 'text-success-ink'
-                    "
-                  >
-                    {{ formatMoney(position.unrealized_pnl, currency, true) }}
-                  </TableCell>
-                </TableRow>
-                <TableEmpty v-if="!linked.positions.length" :colspan="6">
-                  No open positions.
-                </TableEmpty>
-              </TableBody>
-            </Table>
-          </div>
-        </section>
-      </div>
-
-      <OrdersTable :currency="currency" class="animate-rise [animation-delay:240ms]" />
-      <TradeHistory :currency="currency" class="animate-rise [animation-delay:320ms]" />
-    </template>
-  </main>
+    <UnlinkDialog
+      v-if="linked"
+      v-model:open="confirmingUnlink"
+      :broker="broker"
+      :username="linked.username"
+      :connected="linked.connection.connected"
+      :pending="unlink.isLoading.value"
+      @confirm="confirmUnlink"
+    />
+  </PageFrame>
 </template>

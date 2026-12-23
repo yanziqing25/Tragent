@@ -1,226 +1,165 @@
 # Tragent
 
-Tragent researches US equity strategies with LLM agents and trades the accepted ones through
-Interactive Brokers. It supports multiple users, each with their own IBKR account.
+Tragent is a self-hosted web app where LLM agents research trading strategies for US stocks and
+ETFs. You describe an idea in plain language. One agent writes rules for it and backtests them, and
+a second one reviews the work. A strategy that passes can then trade on your Interactive Brokers or
+Futu paper account.
 
-Trading currently runs on IBKR paper accounts only. Live account support is coming soon.
+[![The report of a finished study](assets/report-preview.png)](assets/report.png)
 
-[![Research report](assets/report-preview.png)](assets/report.png)
+<sub>Screenshots use demo data. The app is also available in Chinese, Japanese, Korean, German,
+Spanish and French.</sub>
 
-<sub>Screenshots use demo data.</sub>
+## Research
 
-<details>
-<summary>Account, strategies & research</summary>
+- You confirm the goal before research starts: the symbol, daily or 1-minute bars, the period, long
+  or short, a benchmark, a drawdown limit and trading costs.
+- The Research Agent writes entry and exit rules based on price, volume, technical indicators, the
+  VIX and the 10-year Treasury yield. A Python backtester runs them, up to 24 rules per study, with
+  commission, slippage and borrow fees.
+- A daily study has three rounds. Each round locks in one rule, tests it on a period the agents have
+  not seen, and then adds that period to the training data. A 1-minute study has only one round.
+- The Critic Agent sees the evidence but not the Research Agent's conversation. It can send a rule
+  back before its test, and it reviews the final report.
+- A strategy is selected only if, taken together, the tests beat a simple buy-and-hold of the symbol
+  and stay within the drawdown limit.
+- The report shows every rule tried, every trade, and what SEC filings, news, Morningstar and
+  StockTwits say about the company.
+- Studies run on the server, so you can close the browser. One that fails can be resumed from its
+  last step.
 
-[![Account](assets/account.png)](assets/account.png)
+## Trading
 
-[![Strategies](assets/strategies.png)](assets/strategies.png)
+| Broker | Account | In Tragent |
+| --- | --- | --- |
+| Interactive Brokers | Paper | Daily and 1-minute strategies, manual orders |
+| Futu | Paper | Daily strategies, manual orders |
+| Schwab | Live, read-only | Balances, positions, and the last 30 days of orders and trades |
 
-[![Research](assets/research.png)](assets/research.png)
+> [!WARNING]
+> **Schwab is coming soon.** The code is included, but it has not been tested with a real account.
 
-</details>
+- Daily strategies trade at the open; 1-minute strategies trade as each bar closes.
+- Each strategy trades only the capital allocated to it and leaves the rest of the account
+  untouched.
+- The Strategies page compares each one with its backtest over the same days.
+- You can cap what the strategies buy in a day, pause them all at once, or stop one and close its
+  position.
+- The trade history page can import IBKR Activity Statements and export trades to CSV.
 
-## Features
+[![The Strategies page](assets/strategies.png)](assets/strategies.png)
 
-Research:
+## Getting started
 
-- A Research Agent and a Critic Agent, each a LangChain `create_agent` loop with its own tools.
-  The Critic can accept a draft, reject it, or send it back for one revision.
-- Requests are written in plain language. The parsed goal is shown for confirmation, and missing
-  details are asked for, before any research starts.
-- Market data, backtests, costs, and metrics are computed in Python. The model only reads compact
-  summaries of the results.
-- Out-of-sample results stay hidden until a candidate is locked. Agent steps and tool calls have
-  fixed budgets.
-- SEC filings, Yahoo Finance news, StockTwits, and Reddit posts are retrieved through pgvector as
-  supporting context.
-- Tasks run on Celery workers and are checkpointed in PostgreSQL after every step, so they keep
-  running after the browser closes and can be resumed after a failure.
+You need Docker with Compose, an OpenAI-compatible chat model and embedding model, and a
+[LangSmith](https://smith.langchain.com) API key for tracing.
 
-Trading:
+```bash
+cp .env.example .env    # then fill it in
+docker compose --profile app up -d --build
+```
 
-- Each linked IBKR login runs in its own IB Gateway container.
-- Orders are idempotent and sent to a single broker process over Kafka. The broker reconciles
-  with the Gateway and resends any lost command.
-- Orders, balances, and positions update in the browser over a WebSocket.
-- Deployed strategies run every trading day at 09:00 ET with the same code as the backtest.
-- IBKR Activity Statements (English or Chinese) can be imported, and the trade history can be
-  exported as CSV.
+Open <http://localhost:8080> and register. The Diagnostics page checks the database, the workers,
+the models and your broker connection.
+
+Daily studies need no broker, as their bars come from Yahoo Finance. A linked IBKR account adds
+1-minute bars and news, and a linked Futu account adds Morningstar's reports. An API key for a free
+[Alpaca](https://alpaca.markets) paper account, set in `.env`, adds more news and 1-minute bars for
+studies without IBKR.
+
+Add `--profile monitoring` for Prometheus and a Grafana dashboard of the broker process at
+<http://127.0.0.1:3000>. To use Tragent from other machines, serve it over HTTPS and set
+`S3_PUBLIC_URL` in `.env` to that address.
+
+### Broker setup
+
+- **Interactive Brokers**: log in with your paper username on the Account page. Tragent runs an IB
+  Gateway container for each user. IBKR allows one session per username, and the Gateway takes over
+  that session from TWS or the mobile app. 1-minute strategies need a real-time US stock data
+  subscription to trade.
+- **Futu**: register an OAuth client with the address of your Account page. Set `FUTU_CLIENT_ID` to
+  the `client_id` it returns and `FUTU_CALLBACK_URL` to the same address, then link your account on
+  that page.
+
+  ```bash
+  curl https://webapi.futunn.com/oauth2/register -H 'Content-Type: application/json' -d '{
+    "client_name": "Tragent",
+    "redirect_uris": ["http://localhost:8080/account"],
+    "token_endpoint_auth_method": "none",
+    "grant_types": ["authorization_code", "refresh_token"],
+    "response_types": ["code"],
+    "scope": "quote:read trade:read trade:write accid:*"
+  }'
+  ```
+
+- **Schwab** (untested): create an
+  [Individual app](https://developer.schwab.com/products/trader-api--individual) with the HTTPS
+  address of your Account page as its callback, and fill in the four `SCHWAB_*` settings. Only the
+  Tragent user in `SCHWAB_USER_ID` can link it.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    B[Browser] --> N[Nginx]
-    N --> W[Vue app]
-    N --> A[FastAPI]
-    N --> S[(SeaweedFS)]
-    A --> P[(PostgreSQL)]
-    A --> R[(Redis)]
-    R --> C[Celery worker]
+    B[Browser] --> N[Nginx and Vue app] --> A[FastAPI]
+    A --> R[(Redis)] --> W[Celery worker]
     BT[Celery beat] --> R
-    C --> L[LLM]
-    C --> P
-    C --> S
-    A <--> K[(Kafka)]
-    K <--> BR[Broker]
+    A <--> K[(Kafka)] <--> BR[Broker process]
+    W --> K
+    W --> L[LLM]
+    W --> G
     BR --> G[IB Gateway per user] --> I[IBKR]
+    BR --> F[Futu]
+    A --> S[Schwab]
 ```
 
-| Service | Description |
-| --- | --- |
-| `api` | REST API, SSE for research progress, WebSocket for trading, Gateway management |
-| `worker` | Runs research tasks and strategy deployments |
-| `beat` | Schedules the daily deployment run |
-| `broker` | Holds all Gateway connections, places orders, syncs accounts |
-| `web` | Nginx serving the Vue app and proxying the API and object store |
-
-## Strategies
-
-All strategies are long-only.
-
-| Strategy | Bars | Rule |
-| --- | --- | --- |
-| `moving_average`, `rsi`, `macd` | Daily, 1-minute | Standard parameterized signals |
-| `intraday_rsi` | 1-minute | RSI(14) below 30 to buy, above 70 to sell |
-| `rsi_price_exit` | 1-minute | Exit at VWAP or RSI 70, depending on the entry price |
-| `rsi_vwap_exit` | 1-minute | Buy only below VWAP, exit at VWAP |
-
-Minute strategies close out every position by the end of the session. Yahoo Finance only keeps
-30 days of minute bars, so a minute study covers at most 20 sessions.
-
-## Tech Stack
-
-| Layer | Technologies |
-| --- | --- |
-| Agents | LangChain, LangGraph, LangSmith |
-| Backend | Python, FastAPI, Pydantic, psycopg, Alembic |
-| Data | PostgreSQL + pgvector, Redis, Kafka, SeaweedFS |
-| Jobs | Celery |
-| Brokerage | IB Gateway, ib_async, Docker SDK |
-| Market data | yfinance, exchange-calendars |
-| Frontend | Vue 3, Vite, Pinia, Tailwind CSS, Reka UI, ECharts |
-| Deployment | Docker Compose, Nginx |
-
-## Getting Started
-
-Requirements:
-
-- Docker with Compose
-- An OpenAI-compatible chat model and an embeddings endpoint
-- A LangSmith API key
-- An IBKR login for each user who links an account
-- Python 3.13+ and Node.js 22.18+ for local development
-
-Copy the environment file, fill it in (see the comments in [`.env.example`](.env.example)), and
-pull the Gateway image:
-
-```bash
-cp .env.example .env
-docker pull ghcr.io/gnzsnz/ib-gateway:latest
-```
-
-### Docker
-
-```bash
-docker compose --profile app up -d --build
-```
-
-Open <http://localhost:8080>, register, and link an IBKR login on the Account page. Migrations run
-before the app starts.
-
-### Local development
-
-Start the infrastructure, install the package, and migrate:
-
-```bash
-docker compose up -d
-python -m pip install -e ".[dev]"
-alembic upgrade head
-```
-
-Then start each process in its own terminal:
-
-```bash
-uvicorn tragent.api.app:create_app --factory --reload
-```
-
-```bash
-celery -A tragent.worker worker --concurrency=16 --loglevel=info
-```
-
-```bash
-celery -A tragent.worker beat --loglevel=info
-```
-
-```bash
-python -m tragent.trading.broker
-```
-
-```bash
-cd frontend && npm ci && npm run dev
-```
-
-The frontend runs at <http://localhost:5173> and proxies `/api` to FastAPI. API docs are at
-<http://127.0.0.1:8000/docs>. The API needs access to the Docker socket to manage Gateways, and
-`POSTGRES_POOL_MAX_SIZE` should be at least twice the worker concurrency.
-
-## Deployment
-
-To run more API replicas:
-
-```bash
-docker compose --profile app up -d --scale api=2
-```
-
-Workers can run on any machine that reaches PostgreSQL, Redis, Kafka, and SeaweedFS.
-
-The frontend and API can be deployed separately on subdomains of the same root domain, such as
-`app.example.com` and `api.example.com`. The refresh token cookie is `SameSite=Strict`, so
-different root domains won't work.
-
-```bash
-docker build --build-arg VITE_API_BASE_URL=https://api.example.com -t tragent-web frontend
-```
-
-```dotenv
-CORS_ORIGINS=["https://app.example.com"]
-S3_PUBLIC_URL=https://files.example.com
-```
+Studies are LangGraph workflows on Celery workers, checkpointed in PostgreSQL after every step.
+Orders go through Kafka to one broker process, which holds the IBKR and Futu connections and
+reconnects dropped sessions or rebuilds an IB Gateway that goes down. PostgreSQL also stores
+accounts, orders and price bars; SeaweedFS stores reports and statements.
 
 ## Development
+
+With Python 3.13+, Node.js 26 and `.env` filled in:
+
+```bash
+docker compose up -d --wait
+python -m venv .venv
+source .venv/bin/activate    # .venv\Scripts\Activate.ps1 on Windows
+pip install -e ".[dev]"
+alembic upgrade head
+npm ci --prefix frontend
+scripts/dev.sh               # scripts/dev.ps1 on Windows, in PowerShell 7.3+
+```
+
+The script runs the API, the Celery worker and beat, the broker process and Vite, with the app at
+<http://localhost:5173>. Ctrl+C stops them all. To watch its broker process in Grafana, with Docker
+Desktop:
+
+```bash
+BROKER_METRICS_TARGET=host.docker.internal:9108 docker compose up -d prometheus grafana
+```
+
+To test:
 
 ```bash
 python -m pytest
 ruff check src tests scripts
-cd frontend && npm run type-check && npm run test:unit -- --run
+cd frontend && npm run lint && npm run type-check && npm run test:unit -- --run
 ```
 
-Tests don't call external services. Agent evaluations use a real model:
+After changing a prompt, run `scripts/run_agent_evals.py`, `scripts/run_goal_evals.py` and
+`scripts/run_rule_evals.py`, which evaluate it with your model in LangSmith.
 
-```bash
-python scripts/run_agent_evals.py               # decision scenarios
-python scripts/run_agent_evals.py --with-smoke  # plus an end-to-end run
-```
+## Disclaimer
 
-## Project Structure
+Tragent is for research and education. Nothing it produces is investment advice or a recommendation
+to buy or sell a security. Language models make mistakes, and backtests and paper trading do not
+predict future returns. Use it at your own risk: you are responsible for every order it places, and
+the authors are not liable for any loss.
 
-```text
-src/tragent/
-├── api/          # FastAPI app, auth, diagnostics
-├── research/     # research workflow, persistence, reports
-│   └── agent/    # agents, tools, prompts
-├── quant/        # market data, strategies, backtests
-├── trading/      # Gateways, broker, orders, deployments, statements
-├── storage.py    # object store
-└── worker.py     # Celery app and schedule
-frontend/         # Vue app and Nginx config
-migrations/       # Alembic migrations
-scripts/          # agent evaluations
-```
+Tragent is not affiliated with Interactive Brokers, Futu, Schwab or Alpaca.
 
 ## License
 
 [MIT](LICENSE)
-
-Backtest results are not investment advice.

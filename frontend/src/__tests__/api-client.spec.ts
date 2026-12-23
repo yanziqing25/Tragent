@@ -1,10 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api, ApiError, unwrap, watchTaskEvents } from '@/api/client'
+import { installSession } from '@/api/session'
 import type { TaskStreamEvent } from '@/api/types'
 import { pinia } from '@/stores'
 import { useAuthStore } from '@/stores/auth'
+import { errorMessage } from '@/lib/errors'
 import { taskView } from './fixtures'
+
+installSession()
 
 const fetchMock = vi.fn<typeof fetch>()
 
@@ -47,7 +51,7 @@ describe('api client', () => {
       }
       return request.headers.get('Authorization') === 'Bearer fresh-token'
         ? json(200, [])
-        : json(401, { detail: 'Invalid or expired access token' })
+        : json(401, { detail: { code: 'access_token_invalid' } })
     })
 
     const lists = await Promise.all([
@@ -66,24 +70,32 @@ describe('api client', () => {
 
   it('ends the session when it cannot be renewed but treats a failed sign-in as a plain error', async () => {
     const auth = useAuthStore(pinia)
-    fetchMock.mockResolvedValue(json(401, { detail: 'Incorrect username or password' }))
-    await expect(auth.signIn('researcher', 'wrong')).rejects.toThrow(
-      'Incorrect username or password',
-    )
+    fetchMock.mockResolvedValue(json(401, { detail: { code: 'credentials_incorrect' } }))
+    const failure = await auth.signIn('researcher', 'wrong').catch((cause: unknown) => cause)
+    expect(errorMessage(failure)).toBe('Incorrect username or password.')
     expect(auth.sessionExpired).toBe(false)
 
     auth.token = 'stale-token'
-    fetchMock.mockImplementation(async () => json(401, { detail: 'The session has ended' }))
+    fetchMock.mockImplementation(async () => json(401, { detail: { code: 'session_ended' } }))
     await expect(unwrap(api.GET('/api/research'))).rejects.toBeInstanceOf(ApiError)
     expect(auth.isAuthenticated).toBe(false)
     expect(auth.sessionExpired).toBe(true)
   })
 
-  it('falls back to the status code when the server sends no detail', async () => {
-    fetchMock.mockResolvedValue(json(422, { detail: [{ msg: 'too long' }] }))
-    await expect(unwrap(api.POST('/api/research', { body: { request: 'x' } }))).rejects.toThrow(
-      'Request failed (422).',
+  it('words a notice with its parameters, and a response without one by its status', async () => {
+    fetchMock.mockResolvedValue(json(429, { detail: { code: 'task_limit', params: { limit: 2 } } }))
+    const limited = await unwrap(api.POST('/api/research', { body: { request: 'x' } })).catch(
+      (cause: unknown) => cause,
     )
+    expect(errorMessage(limited)).toBe(
+      'Research tasks queued or running are at your limit of 2; wait for one to finish.',
+    )
+
+    fetchMock.mockResolvedValue(json(422, { detail: [{ msg: 'too long' }] }))
+    const invalid = await unwrap(api.POST('/api/research', { body: { request: 'x' } })).catch(
+      (cause: unknown) => cause,
+    )
+    expect(errorMessage(invalid)).toBe('The request failed (422).')
   })
 
   it('parses live agent, result and error events from the stream', async () => {
@@ -91,7 +103,7 @@ describe('api client', () => {
     fetchMock.mockResolvedValue(
       new Response(
         [
-          'event: agent\ndata: {"source":"research_agent","kind":"tool","message":"Running","tool_name":"run_backtest","agent_status":null}\n\n',
+          'event: agent\ndata: {"source":"research_agent","tool_name":"run_training_backtest","progress":null}\n\n',
           `event: result\ndata: ${JSON.stringify(view)}\n\n`,
         ].join(''),
         { headers: { 'Content-Type': 'text/event-stream' } },

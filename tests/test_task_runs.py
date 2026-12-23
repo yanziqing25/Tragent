@@ -54,3 +54,13 @@ def test_running_progress_extends_only_a_held_slot(redis: fakeredis.FakeRedis) -
 
     assert redis.zscore(task_runs.user_runs_key(1), "task") < queued_until
     assert redis.zscore(task_runs.user_runs_key(1), "unclaimed-task") is None
+
+
+def test_active_runs_count_live_slots_only(redis: fakeredis.FakeRedis) -> None:
+    task_runs.claim_run(redis, "queued", user_id=1, limit=3)
+    task_runs.claim_run(redis, "running", user_id=1, limit=3)
+    task_runs.mark_running(redis, "running", user_id=1)
+    redis.zadd(task_runs.user_runs_key(1), {"lost-task": time() - 1})
+
+    assert task_runs.active_runs(redis, 1) == 2
+    assert task_runs.active_runs(redis, 2) == 0

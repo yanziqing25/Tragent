@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
-import { defineComponent, h, nextTick } from 'vue'
+import { createApp, defineComponent, h, nextTick } from 'vue'
 import { createPinia } from 'pinia'
 import { PiniaColada } from '@pinia/colada'
-import { createApp } from 'vue'
 
+import { watchTaskEvents } from '@/api/client'
 import type { TaskStreamEvent } from '@/api/types'
 import { useLiveTask } from '@/queries/research'
 import { taskView } from './fixtures'
@@ -44,29 +44,39 @@ describe('useLiveTask', () => {
     app.use(createPinia()).use(PiniaColada).mount(document.createElement('div'))
     await flush()
 
-    expect(live.streaming.value).toBe(true)
+    expect(watchTaskEvents).toHaveBeenCalledWith(
+      'task-1',
+      expect.any(AbortSignal),
+      expect.any(Function),
+    )
     stream.emit({
       type: 'agent',
       data: {
         source: 'research_agent',
-        kind: 'tool',
-        message: 'Research Agent · Running run_backtest',
-        tool_name: 'run_backtest',
-        agent_status: {
-          ...taskView(),
-          budget_used: { agent_steps: 4, tool_calls: 3, training_backtests: 2 },
+        tool_name: 'run_training_backtest',
+        activity: null,
+        progress: {
+          active_agent: 'research',
+          critic_round: 0,
+          round: 1,
+          round_returns: [],
+          completed_steps: ['market_data'],
+          tested: 2,
+          sent_back: 0,
+          lock_request: null,
         },
       },
     })
     await flush()
-    expect(live.latestMessage.value).toBe('Research Agent · Running run_backtest')
-    expect(live.task.data.value?.budget_used.agent_steps).toBe(4)
+    expect(live.latestEvent.value?.tool_name).toBe('run_training_backtest')
+    expect(live.task.data.value?.progress?.tested).toBe(2)
 
     stream.emit({ type: 'result', data: taskView({ status: 'selected', run_state: null }) })
     stream.finish()
     await flush()
     expect(live.task.data.value?.status).toBe('selected')
-    expect(live.streaming.value).toBe(false)
+    expect(live.task.data.value?.run_state).toBeNull()
+    expect(watchTaskEvents).toHaveBeenCalledTimes(1)
     app.unmount()
   })
 })
